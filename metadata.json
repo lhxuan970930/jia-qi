@@ -1,0 +1,6 @@
+{
+  "name": "家祺",
+  "description": "溫馨校園像素風格 2D 迷宮遊戲：操控地圖讓家祺躲避三隻不同 AI 的 Amos、蒐集三把鑰匙並抵達校園出口。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
