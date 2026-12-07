@@ -5,49 +5,37 @@ import { TitleScreen } from './components/TitleScreen';
 import { SoundEngine } from './game/audio';
 import { createInitialGameState, extractHudSnapshot, stepGame } from './game/engine';
 import { CampusRenderer } from './game/renderer';
-import { Direction, GameState, HudSnapshot, InputState } from './game/types';
+import { GameState, HudSnapshot, InputState, StageId } from './game/types';
 
-function shouldAutostart(): boolean {
-  if (typeof window === 'undefined') return false;
-  return new URLSearchParams(window.location.search).get('autostart') === '1';
+function parseUrlStartParams(): { autostart: boolean; stage: StageId } {
+  if (typeof window === 'undefined') return { autostart: false, stage: 1 };
+  const params = new URLSearchParams(window.location.search);
+  const autostart = params.get('autostart') === '1';
+  const stage: StageId = params.get('stage') === '2' ? 2 : 1;
+  return { autostart, stage };
 }
 
 export default function App() {
-  const initialScreen = shouldAutostart() ? 'playing' : 'title';
+  const { autostart, stage: initialStage } = parseUrlStartParams();
+  const initialScreen = autostart ? 'playing' : 'title';
 
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const stateRef = useRef<GameState>(createInitialGameState(initialScreen));
+  const stateRef = useRef<GameState>(createInitialGameState(initialScreen, initialStage));
   const rendererRef = useRef<CampusRenderer | null>(null);
   const soundRef = useRef<SoundEngine | null>(null);
 
   const keysHeldRef = useRef<Set<string>>(new Set());
-  const virtualDirRef = useRef<Record<Direction, boolean>>({
-    up: false,
-    down: false,
-    left: false,
-    right: false,
-  });
+  const joystickRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
 
-  // Direct pointer/touch map dragging state: dragging the map shifts the campus beneath Jiaqi
-  const dragRef = useRef<{
-    active: boolean;
-    pointerId: number;
-    startX: number;
-    startY: number;
-    curX: number;
-    curY: number;
-  }>({
-    active: false,
-    pointerId: -1,
-    startX: 0,
-    startY: 0,
-    curX: 0,
-    curY: 0,
-  });
-
+  const [selectedStage, setSelectedStage] = useState<StageId>(initialStage);
   const [hud, setHud] = useState<HudSnapshot>(() => extractHudSnapshot(stateRef.current));
   const [muted, setMuted] = useState(false);
+  // Always show the virtual joystick by default so phones, iPads, Android tablets, and
+  // desktop-mode tablet browsers NEVER miss it; players can still hide/show via the HUD toggle.
+  const [showJoystick, setShowJoystick] = useState<boolean>(true);
+  const showJoystickRef = useRef<boolean>(true);
 
   const lastHudSignatureRef = useRef<string>('');
 
@@ -56,7 +44,10 @@ export default function App() {
     const sig = [
       snap.screen,
       snap.outcome,
+      snap.stage,
       snap.hp,
+      snap.stamina,
+      snap.energyBoostTimer,
       snap.keysCollected,
       snap.chasePhase,
       snap.phaseTimer,
@@ -68,23 +59,39 @@ export default function App() {
     if (force || sig !== lastHudSignatureRef.current) {
       lastHudSignatureRef.current = sig;
       document.body.dataset.state = snap.screen;
+      document.body.dataset.stage = String(snap.stage);
       setHud(snap);
     }
   }, []);
 
   const clearInputs = useCallback(() => {
     keysHeldRef.current.clear();
-    virtualDirRef.current = { up: false, down: false, left: false, right: false };
-    dragRef.current.active = false;
+    joystickRef.current = { dx: 0, dy: 0 };
   }, []);
 
-  const startNewRun = useCallback(() => {
-    clearInputs();
-    stateRef.current = createInitialGameState('playing');
-    document.body.dataset.state = 'playing';
-    syncHudIfChanged(true);
-    mainCanvasRef.current?.focus();
-  }, [clearInputs, syncHudIfChanged]);
+  const startNewRun = useCallback(
+    (stageOverride?: StageId) => {
+      clearInputs();
+      const targetStage = stageOverride ?? stateRef.current.stage;
+      setSelectedStage(targetStage);
+      // Fresh unseeded call generates a brand-new random maze, random keys, and random items!
+      stateRef.current = createInitialGameState('playing', targetStage);
+      document.body.dataset.state = 'playing';
+      document.body.dataset.stage = String(targetStage);
+      syncHudIfChanged(true);
+      mainCanvasRef.current?.focus();
+    },
+    [clearInputs, syncHudIfChanged]
+  );
+
+  const handleSelectStage = useCallback(
+    (stage: StageId) => {
+      setSelectedStage(stage);
+      stateRef.current = createInitialGameState('title', stage);
+      syncHudIfChanged(true);
+    },
+    [syncHudIfChanged]
+  );
 
   const togglePause = useCallback(() => {
     const st = stateRef.current;
@@ -102,9 +109,15 @@ export default function App() {
 
   const backToTitle = useCallback(() => {
     clearInputs();
-    stateRef.current = createInitialGameState('title');
+    const curStage = stateRef.current.stage;
+    setSelectedStage(curStage);
+    stateRef.current = createInitialGameState('title', curStage);
     syncHudIfChanged(true);
   }, [clearInputs, syncHudIfChanged]);
+
+  const handleNextStage = useCallback(() => {
+    startNewRun(2);
+  }, [startNewRun]);
 
   const toggleMute = useCallback(() => {
     if (!soundRef.current) soundRef.current = new SoundEngine();
@@ -112,11 +125,21 @@ export default function App() {
     setMuted(nextMuted);
   }, []);
 
-  const handleVirtualDir = useCallback((dir: Direction, active: boolean) => {
-    virtualDirRef.current[dir] = active;
+  const toggleJoystick = useCallback(() => {
+    setShowJoystick((prev) => {
+      const next = !prev;
+      showJoystickRef.current = next;
+      if (!next) {
+        joystickRef.current = { dx: 0, dy: 0 };
+      }
+      return next;
+    });
   }, []);
 
-  // Store latest handlers in refs so main RAF effect mounts strictly once
+  const handleJoystickChange = useCallback((dx: number, dy: number) => {
+    joystickRef.current = { dx, dy };
+  }, []);
+
   const handlersRef = useRef({
     startNewRun,
     togglePause,
@@ -134,6 +157,7 @@ export default function App() {
 
   useEffect(() => {
     document.body.dataset.state = stateRef.current.screen;
+    document.body.dataset.stage = String(stateRef.current.stage);
 
     if (!rendererRef.current) {
       rendererRef.current = new CampusRenderer();
@@ -147,11 +171,17 @@ export default function App() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const getViewportSize = () => {
+      const el = containerRef.current;
+      const w = el?.clientWidth || window.innerWidth;
+      const h = el?.clientHeight || window.innerHeight;
+      return { w: Math.max(1, Math.floor(w)), h: Math.max(1, Math.floor(h)) };
+    };
+
     const resizeCanvas = () => {
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      canvas.width = Math.max(1, Math.floor(w));
-      canvas.height = Math.max(1, Math.floor(h));
+      const { w, h } = getViewportSize();
+      canvas.width = w;
+      canvas.height = h;
       canvas.style.width = `${w}px`;
       canvas.style.height = `${h}px`;
       ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -160,6 +190,7 @@ export default function App() {
 
     resizeCanvas();
     window.addEventListener('resize', resizeCanvas);
+    window.visualViewport?.addEventListener('resize', resizeCanvas);
 
     const onKeyDown = (e: KeyboardEvent) => {
       const code = e.code;
@@ -176,7 +207,8 @@ export default function App() {
       }
 
       if (st.screen === 'title' && (code === 'Enter' || code === 'Space')) {
-        handlersRef.current.startNewRun();
+        e.preventDefault();
+        handlersRef.current.startNewRun(st.stage);
         return;
       }
 
@@ -191,8 +223,11 @@ export default function App() {
           handlersRef.current.toggleMute();
           return;
         }
-        if (code === 'KeyR' && (st.screen === 'playing' || st.screen === 'paused' || st.screen === 'gameover')) {
-          handlersRef.current.startNewRun();
+        if (
+          code === 'KeyR' &&
+          (st.screen === 'playing' || st.screen === 'paused' || st.screen === 'gameover')
+        ) {
+          handlersRef.current.startNewRun(st.stage);
           return;
         }
       }
@@ -219,37 +254,6 @@ export default function App() {
     window.addEventListener('blur', onWindowBlur);
     document.addEventListener('visibilitychange', onVisibilityChange);
 
-    // Direct map-dragging pointer handlers on canvas
-    const onPointerDown = (e: PointerEvent) => {
-      if (stateRef.current.screen !== 'playing') return;
-      dragRef.current = {
-        active: true,
-        pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        curX: e.clientX,
-        curY: e.clientY,
-      };
-      canvas.setPointerCapture?.(e.pointerId);
-    };
-
-    const onPointerMove = (e: PointerEvent) => {
-      if (!dragRef.current.active || dragRef.current.pointerId !== e.pointerId) return;
-      dragRef.current.curX = e.clientX;
-      dragRef.current.curY = e.clientY;
-    };
-
-    const onPointerUp = (e: PointerEvent) => {
-      if (dragRef.current.pointerId === e.pointerId) {
-        dragRef.current.active = false;
-      }
-    };
-
-    canvas.addEventListener('pointerdown', onPointerDown);
-    canvas.addEventListener('pointermove', onPointerMove);
-    canvas.addEventListener('pointerup', onPointerUp);
-    canvas.addEventListener('pointercancel', onPointerUp);
-
     let rafId = 0;
     let lastTime = performance.now();
     let frameCount = 0;
@@ -261,28 +265,15 @@ export default function App() {
       frameCount++;
 
       const held = keysHeldRef.current;
-      const vDir = virtualDirRef.current;
-
-      // Dragging the map left moves Jiaqi rightward through the campus (direct map manipulation)
-      let dragDx = 0;
-      let dragDy = 0;
-      if (dragRef.current.active) {
-        const dx = dragRef.current.startX - dragRef.current.curX;
-        const dy = dragRef.current.startY - dragRef.current.curY;
-        const dist = Math.hypot(dx, dy);
-        if (dist > 14) {
-          dragDx = dx / dist;
-          dragDy = dy / dist;
-        }
-      }
+      const joy = joystickRef.current;
 
       const input: InputState = {
-        up: held.has('ArrowUp') || held.has('KeyW') || vDir.up,
-        down: held.has('ArrowDown') || held.has('KeyS') || vDir.down,
-        left: held.has('ArrowLeft') || held.has('KeyA') || vDir.left,
-        right: held.has('ArrowRight') || held.has('KeyD') || vDir.right,
-        dragDx,
-        dragDy,
+        up: held.has('ArrowUp') || held.has('KeyW'),
+        down: held.has('ArrowDown') || held.has('KeyS'),
+        left: held.has('ArrowLeft') || held.has('KeyA'),
+        right: held.has('ArrowRight') || held.has('KeyD'),
+        joyDx: joy.dx,
+        joyDy: joy.dy,
       };
 
       const events = stepGame(stateRef.current, input, rawDt);
@@ -290,16 +281,16 @@ export default function App() {
         soundRef.current.playEvents(events);
       }
 
-      // Render full-bleed campus viewport
+      const { w: viewW, h: viewH } = getViewportSize();
       rendererRef.current?.renderMainViewport(
         ctx,
-        window.innerWidth,
-        window.innerHeight,
+        viewW,
+        viewH,
         stateRef.current,
-        nowSec
+        nowSec,
+        showJoystickRef.current
       );
 
-      // Render top-left rectangular black minimap at ~20Hz when mounted
       const miniCanvas = minimapCanvasRef.current;
       if (miniCanvas && stateRef.current.screen !== 'title' && frameCount % 3 === 0) {
         const mCtx = miniCanvas.getContext('2d');
@@ -323,50 +314,57 @@ export default function App() {
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', resizeCanvas);
+      window.visualViewport?.removeEventListener('resize', resizeCanvas);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      canvas.removeEventListener('pointerdown', onPointerDown);
-      canvas.removeEventListener('pointermove', onPointerMove);
-      canvas.removeEventListener('pointerup', onPointerUp);
-      canvas.removeEventListener('pointercancel', onPointerUp);
     };
   }, []);
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-[#F6F3EC]">
-      {/* Isolated full-bleed Canvas2D playfield */}
+    <div
+      ref={containerRef}
+      className="fixed inset-0 w-full h-full overflow-hidden select-none"
+      style={{ backgroundColor: hud.stage === 2 ? '#F7EFE6' : '#F7F5F0' }}
+    >
       <canvas
         ref={mainCanvasRef}
         tabIndex={0}
         data-testid="game-canvas"
-        aria-label="家祺校園迷宮畫布"
-        className="pixel-canvas block w-full h-full outline-none cursor-grab active:cursor-grabbing"
+        aria-label="家祺迷宮畫布"
+        className="pixel-canvas block w-full h-full outline-none"
       />
 
-      {/* Title Screen Overlay */}
-      {hud.screen === 'title' && <TitleScreen onStart={startNewRun} />}
+      {hud.screen === 'title' && (
+        <TitleScreen
+          selectedStage={selectedStage}
+          onSelectStage={handleSelectStage}
+          onStart={(stage) => startNewRun(stage)}
+        />
+      )}
 
-      {/* Active Gameplay HUD */}
       {hud.screen !== 'title' && (
         <GameHud
           hud={hud}
           minimapCanvasRef={minimapCanvasRef}
           muted={muted}
+          showJoystick={showJoystick}
           onToggleMute={toggleMute}
           onTogglePause={togglePause}
-          onRestart={startNewRun}
-          onVirtualDir={handleVirtualDir}
+          onToggleJoystick={toggleJoystick}
+          onRestart={() => startNewRun(stateRef.current.stage)}
+          onJoystickChange={handleJoystickChange}
         />
       )}
 
-      {/* Pause / Victory / Game Over Modal */}
       {(hud.screen === 'paused' || hud.screen === 'gameover') && (
         <StatusModal
           hud={hud}
           onResume={togglePause}
-          onRestart={startNewRun}
+          onRestart={() => startNewRun(stateRef.current.stage)}
+          onNextStage={handleNextStage}
+          onSwitchStage={(stage) => startNewRun(stage)}
           onBackToTitle={backToTitle}
         />
       )}

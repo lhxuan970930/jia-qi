@@ -1,43 +1,7 @@
-import { GridPos, MazeData, TileType } from './types';
+import { CollectibleItem, GridPos, ItemKind, MazeData, StageId, TileType } from './types';
 
-/**
- * Stage 1: Cozy Campus Maze (25 x 19)
- * Legend:
- *  '#' = Classroom / Campus Building Wall
- *  'L' = Hallway Lockers Wall
- *  'P' = Potted Plants / Hedge Wall
- *  '.' = Wooden Campus Hallway Floor
- *  ',' = Central Sunlit Courtyard Floor
- *  'S' = Jiaqi Spawn (center courtyard)
- *  '1' = Amos 1 Spawn (Top-Left corner)
- *  '2' = Amos 2 Spawn (Top-Right corner)
- *  '3' = Amos 3 Spawn (Bottom-Left corner)
- *  'E' = Campus Exit Gate (Bottom-Right corner)
- *
- * Designed as a braided Pac-Man style campus maze with multiple loops,
- * classroom wings, courtyard plaza, and zero single-way death traps.
- */
-const STAGE_1_LAYOUT: readonly string[] = [
-  '#########################',
-  '#1....L.....#.....L....2#',
-  '#.###.#.###.#.###.#.###.#',
-  '#.#...#...#.#.#...#...#.#',
-  '#.#.L.###.#...#.###.L.#.#',
-  '#...#.....#.#.#.....#...#',
-  '###.#.#####.#.#####.#.###',
-  '#...#....P,,,,,P....#...#',
-  '#.###.##.,,,,,,.,##.###.#',
-  '#.....#..,,S,,..#.#.....#',
-  '#.###.##.,,,,,,.,##.###.#',
-  '#...#....P,,,,,P....#...#',
-  '###.#.#####.#.#####.#.###',
-  '#...#.....#.#.#.....#...#',
-  '#.#.L.###.#...#.###.L.#.#',
-  '#.#...#...#.#.#...#...#.#',
-  '#.###.#.###.#.###.#.###.#',
-  '#3....L.....#.....L....E#',
-  '#########################',
-];
+export const MAZE_WIDTH = 25;
+export const MAZE_HEIGHT = 19;
 
 export function isWalkableTile(tile: TileType): boolean {
   return (
@@ -62,74 +26,179 @@ export function createSeededRng(seed: number): () => number {
   };
 }
 
-export function buildStage1Maze(): MazeData {
-  const height = STAGE_1_LAYOUT.length;
-  const width = STAGE_1_LAYOUT[0].length;
+function shuffleInPlace<T>(arr: T[], rng: () => number): T[] {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+/**
+ * Generates a fresh randomized braided Pac-Man-style maze (25 x 19) for Stage 1 or Stage 2.
+ * - Randomized recursive backtracker on odd-coordinate grid cells
+ * - Opens ~45% of interior dead-end / loop-breaking walls so Pac-Man chasing & flanking shines
+ * - Carves a safe sunlit central courtyard / crosswalk plaza around Jiaqi's spawn
+ * - Assigns 6 distinct obstacle types (Classroom/Brick Wall, Lockers/Bikes, Potted Plants/Trees,
+ *   Classroom Desks/Bus Bench, Vending Machine, Bulletin Board/Traffic Bollard) for rich variety
+ * - Guarantees full BFS reachability to all 3 Amos corners, Exit, Keys, and all items.
+ */
+export function generateRandomMaze(stage: StageId, seed: number): MazeData {
+  const width = MAZE_WIDTH;
+  const height = MAZE_HEIGHT;
+  const rng = createSeededRng(seed);
   const tiles: TileType[] = new Array(width * height).fill(TileType.WallClassroom);
 
-  let playerSpawn: GridPos = { col: 12, row: 9 };
-  let amos1: GridPos = { col: 1, row: 1 };
-  let amos2: GridPos = { col: width - 2, row: 1 };
-  let amos3: GridPos = { col: 1, row: height - 2 };
-  let exitTile: GridPos = { col: width - 2, row: height - 2 };
+  const playerSpawn: GridPos = { col: 12, row: 9 };
+  const amos1: GridPos = { col: 1, row: 1 };
+  const amos2: GridPos = { col: width - 2, row: 1 };
+  const amos3: GridPos = { col: 1, row: height - 2 };
+  const exitTile: GridPos = { col: width - 2, row: height - 2 };
 
-  for (let row = 0; row < height; row++) {
-    const line = STAGE_1_LAYOUT[row];
-    for (let col = 0; col < width; col++) {
-      const ch = line[col];
-      const idx = row * width + col;
-      switch (ch) {
-        case '#':
-          tiles[idx] = TileType.WallClassroom;
-          break;
-        case 'L':
-          tiles[idx] = TileType.WallLocker;
-          break;
-        case 'P':
-          tiles[idx] = TileType.WallPlant;
-          break;
-        case ',':
-          tiles[idx] = TileType.FloorCourtyard;
-          break;
-        case 'S':
-          tiles[idx] = TileType.FloorCourtyard;
-          playerSpawn = { col, row };
-          break;
-        case '1':
-          tiles[idx] = TileType.FloorHallway;
-          amos1 = { col, row };
-          break;
-        case '2':
-          tiles[idx] = TileType.FloorHallway;
-          amos2 = { col, row };
-          break;
-        case '3':
-          tiles[idx] = TileType.FloorHallway;
-          amos3 = { col, row };
-          break;
-        case 'E':
-          tiles[idx] = TileType.ExitGate;
-          exitTile = { col, row };
-          break;
-        default:
-          tiles[idx] = TileType.FloorHallway;
-          break;
+  // 1. Recursive backtracker (randomized DFS) on odd cells (1,3..23) x (1,3..17)
+  const visited = new Uint8Array(width * height);
+  const stack: GridPos[] = [{ col: 1, row: 1 }];
+  visited[1 * width + 1] = 1;
+  tiles[1 * width + 1] = TileType.FloorHallway;
+
+  const dirs = [
+    [0, -2],
+    [0, 2],
+    [-2, 0],
+    [2, 0],
+  ];
+
+  while (stack.length > 0) {
+    const cur = stack[stack.length - 1];
+    const neighbors: Array<{ nc: number; nr: number; wc: number; wr: number }> = [];
+
+    for (let i = 0; i < 4; i++) {
+      const nc = cur.col + dirs[i][0];
+      const nr = cur.row + dirs[i][1];
+      if (nc >= 1 && nc <= width - 2 && nr >= 1 && nr <= height - 2) {
+        if (visited[nr * width + nc] === 0) {
+          neighbors.push({
+            nc,
+            nr,
+            wc: cur.col + dirs[i][0] / 2,
+            wr: cur.row + dirs[i][1] / 2,
+          });
+        }
+      }
+    }
+
+    if (neighbors.length === 0) {
+      stack.pop();
+    } else {
+      const pick = neighbors[Math.floor(rng() * neighbors.length)];
+      visited[pick.nr * width + pick.nc] = 1;
+      tiles[pick.wr * width + pick.wc] = TileType.FloorHallway;
+      tiles[pick.nr * width + pick.nc] = TileType.FloorHallway;
+      stack.push({ col: pick.nc, row: pick.nr });
+    }
+  }
+
+  // 2. Braid the maze: break dead ends & add random Pac-Man loops so escaping feels strategic
+  const cardinals = [
+    [0, -1],
+    [0, 1],
+    [-1, 0],
+    [1, 0],
+  ];
+
+  for (let row = 1; row < height - 1; row += 2) {
+    for (let col = 1; col < width - 1; col += 2) {
+      let openCount = 0;
+      const wallNeighbors: GridPos[] = [];
+      for (const [dc, dr] of cardinals) {
+        const nc = col + dc;
+        const nr = row + dr;
+        if (nc <= 0 || nc >= width - 1 || nr <= 0 || nr >= height - 1) continue;
+        if (isWalkableTile(tiles[nr * width + nc])) {
+          openCount++;
+        } else {
+          wallNeighbors.push({ col: nc, row: nr });
+        }
+      }
+      // Eliminate most dead ends (85%) and add extra cross-corridor loops (24%)
+      if (wallNeighbors.length > 0 && (openCount <= 1 ? rng() < 0.85 : rng() < 0.24)) {
+        const chosen = wallNeighbors[Math.floor(rng() * wallNeighbors.length)];
+        tiles[chosen.row * width + chosen.col] = TileType.FloorHallway;
       }
     }
   }
 
-  // Ensure Row 9 left/right wings connect cleanly into courtyard
-  tiles[9 * width + 6] = TileType.FloorHallway;
-  tiles[9 * width + 7] = TileType.FloorHallway;
-  tiles[9 * width + 8] = TileType.FloorCourtyard;
-  tiles[9 * width + 16] = TileType.FloorCourtyard;
-  tiles[9 * width + 17] = TileType.FloorHallway;
-  tiles[9 * width + 18] = TileType.FloorHallway;
-  // Also open vertical courtyard doors at col 12 rows 6 and 12
-  tiles[6 * width + 12] = TileType.FloorHallway;
-  tiles[12 * width + 12] = TileType.FloorHallway;
+  // 3. Carve a cozy central courtyard / sunlit plaza (3x3 around spawn + 4 cardinal exits)
+  for (let r = playerSpawn.row - 1; r <= playerSpawn.row + 1; r++) {
+    for (let c = playerSpawn.col - 1; c <= playerSpawn.col + 1; c++) {
+      tiles[r * width + c] = TileType.FloorCourtyard;
+    }
+  }
+  // Ensure 4 clear corridors radiating out from central plaza
+  tiles[(playerSpawn.row - 2) * width + playerSpawn.col] = TileType.FloorHallway;
+  tiles[(playerSpawn.row + 2) * width + playerSpawn.col] = TileType.FloorHallway;
+  tiles[playerSpawn.row * width + (playerSpawn.col - 2)] = TileType.FloorHallway;
+  tiles[playerSpawn.row * width + (playerSpawn.col + 2)] = TileType.FloorHallway;
 
-  // Candidate pools for the 3 keys in distinct corner sectors of the campus
+  // Give Stage 2 extra sidewalk crosswalk patches along the middle horizontal avenue
+  if (stage === 2) {
+    for (let c = 2; c < width - 2; c++) {
+      if (isWalkableTile(tiles[playerSpawn.row * width + c])) {
+        tiles[playerSpawn.row * width + c] = TileType.FloorCourtyard;
+      }
+    }
+  }
+
+  // Ensure exact corners for 3 Amos & Exit are open
+  tiles[amos1.row * width + amos1.col] = TileType.FloorHallway;
+  tiles[amos2.row * width + amos2.col] = TileType.FloorHallway;
+  tiles[amos3.row * width + amos3.col] = TileType.FloorHallway;
+  tiles[exitTile.row * width + exitTile.col] = TileType.ExitGate;
+
+  // 4. Decorate interior walls with 6 rich, varied obstacle types!
+  // Outer perimeter stays Classroom/School Wall (with occasional lockers/plants on inner border)
+  const decorativeObstacles: TileType[] = [
+    TileType.WallClassroom,
+    TileType.WallClassroom,
+    TileType.WallLocker,
+    TileType.WallPlant,
+    TileType.WallDesk,
+    TileType.WallVending,
+    TileType.WallBulletin,
+  ];
+
+  const interiorWallIndices: number[] = [];
+  for (let row = 1; row < height - 1; row++) {
+    for (let col = 1; col < width - 1; col++) {
+      const idx = row * width + col;
+      if (!isWalkableTile(tiles[idx])) {
+        interiorWallIndices.push(idx);
+      }
+    }
+  }
+
+  // Shuffle interior wall indices so every single obstacle variety is guaranteed to appear
+  shuffleInPlace(interiorWallIndices, rng);
+  const guaranteedTypes: TileType[] = [
+    TileType.WallLocker,
+    TileType.WallPlant,
+    TileType.WallDesk,
+    TileType.WallVending,
+    TileType.WallBulletin,
+    TileType.WallClassroom,
+  ];
+  for (let i = 0; i < interiorWallIndices.length; i++) {
+    const idx = interiorWallIndices[i];
+    if (i < guaranteedTypes.length * 3) {
+      tiles[idx] = guaranteedTypes[i % guaranteedTypes.length];
+    } else {
+      tiles[idx] = decorativeObstacles[Math.floor(rng() * decorativeObstacles.length)];
+    }
+  }
+
+  // 5. Collect key candidate pools across distinct outer corner quadrants
   const sectorNW: GridPos[] = [];
   const sectorNE: GridPos[] = [];
   const sectorSW: GridPos[] = [];
@@ -143,29 +212,29 @@ export function buildStage1Maze(): MazeData {
     `${exitTile.col},${exitTile.row}`,
   ]);
 
-  const reachable = computeDistanceMap(
-    {
-      width,
-      height,
-      tiles,
-      playerSpawn,
-      amosSpawns: [amos1, amos2, amos3],
-      exitTile,
-      keyCandidates: [[], [], []],
-    },
-    playerSpawn
-  );
+  const tempMaze: MazeData = {
+    stage,
+    seed,
+    width,
+    height,
+    tiles,
+    playerSpawn,
+    amosSpawns: [amos1, amos2, amos3],
+    exitTile,
+    keyCandidates: [[], [], []],
+  };
+
+  const reachable = computeDistanceMap(tempMaze, playerSpawn);
 
   for (let row = 1; row < height - 1; row++) {
     for (let col = 1; col < width - 1; col++) {
       if (!isWalkableTile(tiles[row * width + col])) continue;
       if (reserved.has(`${col},${row}`)) continue;
       const distFromSpawn = reachable[row * width + col];
-      if (distFromSpawn < 8 || !Number.isFinite(distFromSpawn)) continue;
+      if (!Number.isFinite(distFromSpawn) || distFromSpawn < 7) continue;
 
-      const isOuterCornerZone =
-        (col <= 7 || col >= width - 8) && (row <= 6 || row >= height - 7);
-      if (!isOuterCornerZone) continue;
+      const isOuterZone = (col <= 8 || col >= width - 9) && (row <= 6 || row >= height - 7);
+      if (!isOuterZone) continue;
 
       if (col < 12 && row < 9) {
         sectorNW.push({ col, row });
@@ -179,23 +248,8 @@ export function buildStage1Maze(): MazeData {
     }
   }
 
-  // Merge SE into one of the three pools or pick 3 of the 4 corners randomly per run
-  // We store 3 distinct corner pools so every run randomly places keys across corners.
-  const keyCandidates: [GridPos[], GridPos[], GridPos[]] = [
-    sectorNW,
-    sectorNE,
-    [...sectorSW, ...sectorSE],
-  ];
-
-  return {
-    width,
-    height,
-    tiles,
-    playerSpawn,
-    amosSpawns: [amos1, amos2, amos3],
-    exitTile,
-    keyCandidates,
-  };
+  tempMaze.keyCandidates = [sectorNW, sectorNE, [...sectorSW, ...sectorSE]];
+  return tempMaze;
 }
 
 /**
@@ -316,4 +370,63 @@ export function pickRandomKeyPositions(maze: MazeData, rng: () => number): GridP
   }
 
   return picked;
+}
+
+/**
+ * Randomly scatters Hearts (3), Chocolates (10), and Energy Drinks (3) across reachable maze tiles,
+ * ensuring zero overlap with spawn, Amos corners, Exit, or Keys.
+ */
+export function pickRandomItems(
+  maze: MazeData,
+  keyPositions: GridPos[],
+  rng: () => number,
+  heartCount = 3,
+  chocolateCount = 10,
+  energyCount = 3
+): CollectibleItem[] {
+  const forbidden = new Set<string>([
+    `${maze.playerSpawn.col},${maze.playerSpawn.row}`,
+    `${maze.exitTile.col},${maze.exitTile.row}`,
+    ...maze.amosSpawns.map((s) => `${s.col},${s.row}`),
+    ...keyPositions.map((k) => `${k.col},${k.row}`),
+  ]);
+
+  const reachable = computeDistanceMap(maze, maze.playerSpawn);
+  const available: GridPos[] = [];
+
+  for (let row = 1; row < maze.height - 1; row++) {
+    for (let col = 1; col < maze.width - 1; col++) {
+      if (!isWalkableAt(maze, col, row)) continue;
+      if (forbidden.has(`${col},${row}`)) continue;
+      const d = reachable[row * maze.width + col];
+      if (!Number.isFinite(d) || d < 2) continue;
+      available.push({ col, row });
+    }
+  }
+
+  shuffleInPlace(available, rng);
+
+  const items: CollectibleItem[] = [];
+  let cursor = 0;
+  let nextId = 1;
+
+  const pushKind = (kind: ItemKind, count: number) => {
+    for (let i = 0; i < count && cursor < available.length; i++, cursor++) {
+      const pos = available[cursor];
+      items.push({
+        id: nextId++,
+        kind,
+        col: pos.col,
+        row: pos.row,
+        collected: false,
+        bobOffset: rng() * Math.PI * 2,
+      });
+    }
+  };
+
+  pushKind('heart', heartCount);
+  pushKind('chocolate', chocolateCount);
+  pushKind('energy', energyCount);
+
+  return items;
 }

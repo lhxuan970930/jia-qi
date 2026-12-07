@@ -81,6 +81,21 @@ export class SoundEngine {
           this.playTone(880, 0.14, 'square', 0.06, 0.08);
           this.playTone(1174.66, 0.22, 'triangle', 0.075, 0.16);
           break;
+        case 'heart_pickup':
+          this.playTone(523.25, 0.11, 'triangle', 0.07, 0);
+          this.playTone(659.25, 0.12, 'triangle', 0.075, 0.08);
+          this.playTone(783.99, 0.2, 'sine', 0.08, 0.16);
+          break;
+        case 'chocolate_pickup':
+          this.playTone(587.33, 0.09, 'triangle', 0.065, 0);
+          this.playTone(740, 0.14, 'triangle', 0.07, 0.07);
+          break;
+        case 'energy_pickup':
+          this.playTone(523.25, 0.08, 'square', 0.05, 0);
+          this.playTone(659.25, 0.08, 'square', 0.055, 0.06);
+          this.playTone(783.99, 0.09, 'square', 0.06, 0.12);
+          this.playTone(1046.5, 0.24, 'triangle', 0.08, 0.18);
+          break;
         case 'exit_unlock':
           // Warm school chime arpeggio
           this.playTone(523.25, 0.16, 'triangle', 0.08, 0.0);

@@ -5,6 +5,8 @@ interface StatusModalProps {
   hud: HudSnapshot;
   onResume: () => void;
   onRestart: () => void;
+  onNextStage: () => void;
+  onSwitchStage: (stage: 1 | 2) => void;
   onBackToTitle: () => void;
 }
 
@@ -14,8 +16,19 @@ function formatDuration(totalSec: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
-export function StatusModal({ hud, onResume, onRestart, onBackToTitle }: StatusModalProps) {
+export function StatusModal({
+  hud,
+  onResume,
+  onRestart,
+  onNextStage,
+  onSwitchStage,
+  onBackToTitle,
+}: StatusModalProps) {
+  const stageSubtitle =
+    hud.stage === 2 ? '第二關 · 放學回家的路' : '第一關 · 校園晨霧迷宮';
+
   if (hud.screen === 'paused') {
+    const otherStage: 1 | 2 = hud.stage === 1 ? 2 : 1;
     return (
       <div
         className="fixed inset-0 z-30 flex items-center justify-center p-4"
@@ -28,7 +41,7 @@ export function StatusModal({ hud, onResume, onRestart, onBackToTitle }: StatusM
           <h2 id="pause-title" className="font-pixel text-2xl font-bold text-[#2E2118] mb-2">
             遊戲暫停
           </h2>
-          <p className="text-xs text-[#6D5643] mb-6">第一關 · 校園晨霧迷宮</p>
+          <p className="text-xs text-[#6D5643] mb-6">{stageSubtitle}</p>
 
           <div className="grid grid-cols-3 gap-2 py-3 mb-6 border-y border-[#DFD2BE]">
             <div>
@@ -38,15 +51,15 @@ export function StatusModal({ hud, onResume, onRestart, onBackToTitle }: StatusM
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-[#7B6552]">已找鑰匙</div>
+              <div className="text-[11px] text-[#7B6552]">剩餘體力</div>
               <div className="font-mono-num text-base font-bold text-[#2E2118]">
-                {hud.keysCollected}/{hud.totalKeys}
+                {hud.stamina}/{hud.maxStamina}
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-[#7B6552]">探索進度</div>
+              <div className="text-[11px] text-[#7B6552]">已找鑰匙</div>
               <div className="font-mono-num text-base font-bold text-[#2E2118]">
-                {hud.exploredPercent}%
+                {hud.keysCollected}/{hud.totalKeys}
               </div>
             </div>
           </div>
@@ -64,7 +77,14 @@ export function StatusModal({ hud, onResume, onRestart, onBackToTitle }: StatusM
               onClick={onRestart}
               className="pixel-btn cursor-pointer bg-[#F5ECDC] hover:bg-[#EBDEC8] text-[#3B2B1E] font-bold py-2.5 px-4 whitespace-nowrap"
             >
-              重新開始第一關
+              刷新隨機地圖重玩
+            </button>
+            <button
+              type="button"
+              onClick={() => onSwitchStage(otherStage)}
+              className="pixel-btn cursor-pointer bg-[#F5ECDC] hover:bg-[#EBDEC8] text-[#3B2B1E] font-bold py-2.5 px-4 whitespace-nowrap"
+            >
+              {otherStage === 2 ? '切換至第二關：回家的路' : '切換至第一關：校園迷宮'}
             </button>
             <button
               type="button"
@@ -81,6 +101,7 @@ export function StatusModal({ hud, onResume, onRestart, onBackToTitle }: StatusM
 
   if (hud.screen === 'gameover') {
     const isVictory = hud.outcome === 'victory';
+    const hasNextStage = isVictory && hud.stage === 1;
 
     return (
       <div
@@ -92,7 +113,7 @@ export function StatusModal({ hud, onResume, onRestart, onBackToTitle }: StatusM
       >
         <div className="pixel-panel w-full max-w-md px-7 py-7 text-center">
           <div className="text-xs font-bold tracking-widest text-[#7B614C] mb-2">
-            {isVictory ? '第一關通關' : '體力耗盡'}
+            {isVictory ? (hud.stage === 2 ? '第二關通關' : '第一關通關') : '體力耗盡'}
           </div>
 
           <h2
@@ -102,12 +123,18 @@ export function StatusModal({ hud, onResume, onRestart, onBackToTitle }: StatusM
               isVictory ? 'text-[#1F6B43]' : 'text-[#991B1B]'
             }`}
           >
-            {isVictory ? '順利走出校園迷宮！' : hud.defeatReason || DEFEAT_MESSAGE}
+            {isVictory
+              ? hud.stage === 2
+                ? '順利回到溫暖的家！'
+                : '順利走出校園迷宮！'
+              : hud.defeatReason || DEFEAT_MESSAGE}
           </h2>
 
           <p className="text-xs sm:text-sm text-[#5A4738] mb-6 leading-relaxed">
             {isVictory
-              ? '家祺成功避開三隻 Amos 的包夾，集齊三把鑰匙並抵達校園出口。'
+              ? hud.stage === 2
+                ? '家祺在夕陽放學路上成功避開三位 Amos，安全抵達家門。'
+                : '家祺集齊三把鑰匙走出校園，接下來準備踏上夕陽放學回家的路！'
               : '家祺的血量已歸零，無法再繼續應付三位 Amos 的追擊。'}
           </p>
 
@@ -135,14 +162,25 @@ export function StatusModal({ hud, onResume, onRestart, onBackToTitle }: StatusM
           </div>
 
           <div className="flex flex-col sm:flex-row gap-2.5 justify-center">
-            <button
-              type="button"
-              data-start="true"
-              onClick={onRestart}
-              className="pixel-btn cursor-pointer flex-1 bg-[#B85D3B] hover:bg-[#A44E2E] text-[#FFFBF4] font-bold py-2.5 px-5 whitespace-nowrap"
-            >
-              {isVictory ? '再玩一次' : '重新挑戰'}
-            </button>
+            {hasNextStage ? (
+              <button
+                type="button"
+                data-start="true"
+                onClick={onNextStage}
+                className="pixel-btn cursor-pointer flex-1 bg-[#B85D3B] hover:bg-[#A44E2E] text-[#FFFBF4] font-bold py-2.5 px-5 whitespace-nowrap"
+              >
+                前往第二關：回家的路
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-start="true"
+                onClick={onRestart}
+                className="pixel-btn cursor-pointer flex-1 bg-[#B85D3B] hover:bg-[#A44E2E] text-[#FFFBF4] font-bold py-2.5 px-5 whitespace-nowrap"
+              >
+                {isVictory ? '隨機新地圖再玩一次' : '刷新地圖重新挑戰'}
+              </button>
+            )}
             <button
               type="button"
               onClick={onBackToTitle}

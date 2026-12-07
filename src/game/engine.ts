@@ -1,10 +1,11 @@
 import { chooseAmosNextDirection, computeAmosChaseTarget, DIR_VECTORS, OPPOSITE_DIR } from './ai';
 import {
-  buildStage1Maze,
   computeDistanceMap,
   createSeededRng,
+  generateRandomMaze,
   isWalkableAt,
   isWalkableTile,
+  pickRandomItems,
   pickRandomKeyPositions,
 } from './maze';
 import {
@@ -17,22 +18,47 @@ import {
   InputState,
   KeyItem,
   Particle,
+  StageId,
 } from './types';
 
 export const PLAYER_MAX_HP = 50;
+export const PLAYER_MAX_STAMINA = 100;
+export const STAMINA_DRAIN_PER_SEC = 4.2; // Drains smoothly while moving (~24s full-to-empty without chocolates)
+export const HEART_HEAL_AMOUNT = 5;
+export const CHOCOLATE_STAMINA_AMOUNT = 20;
+export const HEART_COUNT = 3;
+export const CHOCOLATE_COUNT = 15;
+export const ENERGY_DRINK_COUNT = 3;
+export const ENERGY_BOOST_MULTIPLIER = 1.5;
+export const ENERGY_BOOST_DURATION = 8.0;
+
 export const CAUGHT_DAMAGE = 5;
 export const REWIND_SECONDS = 3.0;
 export const CHASE_DURATION = 15.0;
 export const RETREAT_DURATION = 5.0;
-export const PLAYER_SPEED = 4.45; // tiles/sec
-export const VISION_RADIUS_TILES = 3.45;
-export const REVEAL_RADIUS_TILES = 3.55;
+export const BASE_PLAYER_SPEED = 4.2; // tiles/sec (x1.2 at 100 stamina = 5.04, x0.5 at 0 stamina = 2.1)
+export const VISION_RADIUS_TILES = 3.55;
+export const REVEAL_RADIUS_TILES = 3.65;
 export const CAUGHT_DISTANCE_TILES = 0.58;
 export const INVULN_AFTER_HIT = 1.85;
 export const PARTICLE_POOL_SIZE = 72;
 
 export const CAUGHT_TOAST_MESSAGE = '你被抓到了，為了不被騷擾，主動後退';
 export const DEFEAT_MESSAGE = '最終不堪其擾倒下了';
+export const HEART_TOAST_MESSAGE = '恭喜恢復生命值';
+export const CHOCOLATE_TOAST_MESSAGE = '血糖值恢復!';
+export const ENERGY_TOAST_MESSAGE = '恭喜獲得生命的泉源 加祺重獲新生了';
+
+/**
+ * Computes current speed multiplier from stamina (0 -> 0.5x, 100 -> 1.2x)
+ * multiplied by 1.5x when Energy Drink buff is active!
+ */
+export function computePlayerSpeedMultiplier(stamina: number, energyBoostTimer: number): number {
+  const clamped = Math.max(0, Math.min(PLAYER_MAX_STAMINA, stamina));
+  const staminaFactor = 0.5 + (clamped / PLAYER_MAX_STAMINA) * (1.2 - 0.5);
+  const boostFactor = energyBoostTimer > 0 ? ENERGY_BOOST_MULTIPLIER : 1.0;
+  return staminaFactor * boostFactor;
+}
 
 export function createParticlePool(): Particle[] {
   const pool: Particle[] = [];
@@ -79,11 +105,22 @@ export function spawnParticles(
 
 export function createInitialGameState(
   initialScreen: GameScreenState = 'title',
+  stage: StageId = 1,
   seed?: number
 ): GameState {
-  const maze = buildStage1Maze();
-  const rng = createSeededRng(seed ?? (Date.now() ^ (Math.random() * 0xffffffff)));
+  const actualSeed =
+    seed !== undefined ? seed : ((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
+  const maze = generateRandomMaze(stage, actualSeed);
+  const rng = createSeededRng((actualSeed ^ 0x9e3779b9) >>> 0);
   const keyPositions = pickRandomKeyPositions(maze, rng);
+  const items = pickRandomItems(
+    maze,
+    keyPositions,
+    rng,
+    HEART_COUNT,
+    CHOCOLATE_COUNT,
+    ENERGY_DRINK_COUNT
+  );
 
   const keys: KeyItem[] = keyPositions.map((pos, idx) => ({
     id: idx + 1,
@@ -103,6 +140,9 @@ export function createInitialGameState(
   const playerX = maze.playerSpawn.col + 0.5;
   const playerY = maze.playerSpawn.row + 0.5;
 
+  // Stage 2 slightly increases Amos pace while staying fair and escapable
+  const stageSpeedBonus = stage === 2 ? 0.22 : 0;
+
   const amosList: [AmosEntity, AmosEntity, AmosEntity] = [
     {
       id: 1,
@@ -113,7 +153,7 @@ export function createInitialGameState(
       dir: 'right',
       targetTile: { ...maze.playerSpawn },
       walkCycle: 0,
-      speed: 3.3,
+      speed: 3.15 + stageSpeedBonus,
       stunTimer: 0,
       spawnTile: { ...maze.amosSpawns[0] },
     },
@@ -126,7 +166,7 @@ export function createInitialGameState(
       dir: 'left',
       targetTile: { ...maze.playerSpawn },
       walkCycle: 0,
-      speed: 3.15,
+      speed: 3.0 + stageSpeedBonus,
       stunTimer: 0,
       spawnTile: { ...maze.amosSpawns[1] },
     },
@@ -139,7 +179,7 @@ export function createInitialGameState(
       dir: 'right',
       targetTile: { ...maze.playerSpawn },
       walkCycle: 0,
-      speed: 3.2,
+      speed: 3.05 + stageSpeedBonus,
       stunTimer: 0,
       spawnTile: { ...maze.amosSpawns[2] },
     },
@@ -148,7 +188,7 @@ export function createInitialGameState(
   const state: GameState = {
     screen: initialScreen,
     outcome: 'none',
-    stage: 1,
+    stage,
     maze,
     explored,
     exploredCount: 0,
@@ -161,11 +201,15 @@ export function createInitialGameState(
       walkCycle: 0,
       hp: PLAYER_MAX_HP,
       maxHp: PLAYER_MAX_HP,
+      stamina: PLAYER_MAX_STAMINA,
+      maxStamina: PLAYER_MAX_STAMINA,
+      energyBoostTimer: 0,
       invulnTimer: 0,
       hitFlashTimer: 0,
     },
     amosList,
     keys,
+    items,
     keysCollected: 0,
     chasePhase: 'chase',
     phaseTimer: CHASE_DURATION,
@@ -215,7 +259,7 @@ export function revealFogAroundPlayer(state: GameState): void {
 function pushToast(
   state: GameState,
   text: string,
-  tone: 'alert' | 'key' | 'info' | 'unlock',
+  tone: 'alert' | 'key' | 'info' | 'unlock' | 'heal' | 'boost',
   duration = 2.8
 ): void {
   state.toast = {
@@ -245,10 +289,10 @@ function canOccupyPoint(state: GameState, x: number, y: number, radius = 0.31): 
 }
 
 /**
- * Moves Jiaqi's world coordinates (visually shifting the map under her while she stays centered).
- * Includes smooth Pac-Man corridor alignment assist so turning around corners feels silky.
+ * Moves Jiaqi directly across the maze corridors using keyboard or virtual joystick.
+ * Speed scales continuously with stamina (1.2x at 100 -> 0.5x at 0) and 1.5x when Energy Drink is active.
  */
-function movePlayerOnMap(state: GameState, input: InputState, dt: number): void {
+function movePlayer(state: GameState, input: InputState, dt: number): void {
   const { player } = state;
   let vx = 0;
   let vy = 0;
@@ -258,9 +302,9 @@ function movePlayerOnMap(state: GameState, input: InputState, dt: number): void 
   if (input.up) vy -= 1;
   if (input.down) vy += 1;
 
-  if (vx === 0 && vy === 0 && (Math.abs(input.dragDx) > 0.05 || Math.abs(input.dragDy) > 0.05)) {
-    vx = input.dragDx;
-    vy = input.dragDy;
+  if (vx === 0 && vy === 0 && (Math.abs(input.joyDx) > 0.08 || Math.abs(input.joyDy) > 0.08)) {
+    vx = input.joyDx;
+    vy = input.joyDy;
   }
 
   const mag = Math.hypot(vx, vy);
@@ -269,27 +313,27 @@ function movePlayerOnMap(state: GameState, input: InputState, dt: number): void 
     return;
   }
 
+  // Clamp magnitude to 1 while preserving proportional analog stick speed if gentle
+  const speedScale = Math.min(1, mag);
   vx /= mag;
   vy /= mag;
 
-  // Update primary facing direction
   if (Math.abs(vx) >= Math.abs(vy)) {
     player.dir = vx > 0 ? 'right' : 'left';
   } else {
     player.dir = vy > 0 ? 'down' : 'up';
   }
 
-  const step = PLAYER_SPEED * dt;
+  const mult = computePlayerSpeedMultiplier(player.stamina, player.energyBoostTimer);
+  const step = BASE_PLAYER_SPEED * mult * speedScale * dt;
   const prevX = player.x;
   const prevY = player.y;
 
-  // Axis-separated movement with corner nudge assist
   if (Math.abs(vx) > 0.01) {
     const nextX = player.x + vx * step;
     if (canOccupyPoint(state, nextX, player.y)) {
       player.x = nextX;
     } else {
-      // Gentle corridor centering assist along Y when trying to slip into a horizontal hallway
       const tileCenterY = Math.floor(player.y) + 0.5;
       const diffY = tileCenterY - player.y;
       if (Math.abs(diffY) > 0.02 && Math.abs(diffY) < 0.42) {
@@ -306,7 +350,6 @@ function movePlayerOnMap(state: GameState, input: InputState, dt: number): void 
     if (canOccupyPoint(state, player.x, nextY)) {
       player.y = nextY;
     } else {
-      // Gentle corridor centering assist along X when trying to slip into a vertical hallway
       const tileCenterX = Math.floor(player.x) + 0.5;
       const diffX = tileCenterX - player.x;
       if (Math.abs(diffX) > 0.02 && Math.abs(diffX) < 0.42) {
@@ -321,11 +364,19 @@ function movePlayerOnMap(state: GameState, input: InputState, dt: number): void 
   const movedDist = Math.hypot(player.x - prevX, player.y - prevY);
   player.moving = movedDist > 0.0005;
   if (player.moving) {
+    // Drain stamina strictly while Jiaqi is moving
+    player.stamina = Math.max(0, player.stamina - STAMINA_DRAIN_PER_SEC * dt);
+
     player.walkCycle += movedDist * 3.8;
     state.footstepAccum += movedDist;
     if (state.footstepAccum >= 1.15) {
       state.footstepAccum -= 1.15;
       state.events.push('footstep');
+    }
+
+    // Subtle energy drink sparkle trail
+    if (player.energyBoostTimer > 0 && Math.random() < 0.35) {
+      spawnParticles(state, player.x, player.y + 0.15, 1, '#38BDF8', 0.9);
     }
   }
 }
@@ -342,17 +393,17 @@ function recordPlayerHistory(state: GameState): void {
     });
   }
 
-  // Keep ~6 seconds of history (plenty for 3-second rewind)
   const cutoff = elapsedTime - 6.0;
   while (history.length > 2 && history[1].time < cutoff) {
     history.shift();
   }
 }
 
-/**
- * Finds Jiaqi's recorded position ~3.0 seconds prior to the current elapsed time.
- */
-export function getPositionThreeSecondsAgo(state: GameState): PositionSnapshotLike {
+export function getPositionThreeSecondsAgo(state: GameState): {
+  x: number;
+  y: number;
+  dir: Direction;
+} {
   const targetTime = state.elapsedTime - REWIND_SECONDS;
   const { history } = state;
   if (history.length === 0) {
@@ -373,19 +424,13 @@ export function getPositionThreeSecondsAgo(state: GameState): PositionSnapshotLi
   return { x: chosen.x, y: chosen.y, dir: chosen.dir };
 }
 
-interface PositionSnapshotLike {
-  x: number;
-  y: number;
-  dir: Direction;
-}
-
 function updateAmosEntities(state: GameState, dt: number): void {
   const { maze, player, amosList, chasePhase } = state;
   const playerTile = {
     col: Math.floor(player.x),
     row: Math.floor(player.y),
   };
-  const playerDistMap = computeDistanceMap(maze, playerTile);
+  let playerDistMap: Float32Array | null = null;
 
   for (let i = 0; i < amosList.length; i++) {
     const amos = amosList[i];
@@ -411,18 +456,18 @@ function updateAmosEntities(state: GameState, dt: number): void {
       const nextCol = col + dv.dc;
       const nextRow = row + dv.dr;
 
-      // Distance along current direction to current tile center
       const distToCenter =
         dv.dc !== 0 ? (centerX - amos.x) * dv.dc : (centerY - amos.y) * dv.dr;
 
-      // Check if we are arriving at or crossing tile center (decision point)
       if (distToCenter >= 0 && distToCenter <= remaining) {
         amos.x = centerX;
         amos.y = centerY;
         remaining -= distToCenter;
         amos.walkCycle += distToCenter * 3.4;
 
-        // Pick next direction at tile center
+        if (!playerDistMap) {
+          playerDistMap = computeDistanceMap(maze, playerTile);
+        }
         amos.dir = chooseAmosNextDirection(
           amos,
           maze,
@@ -436,17 +481,18 @@ function updateAmosEntities(state: GameState, dt: number): void {
           break;
         }
 
-        // Advance slightly past center so we don't re-trigger on same frame
         const nudge = Math.min(remaining, 0.45);
         amos.x += newDv.dc * nudge;
         amos.y += newDv.dr * nudge;
         amos.walkCycle += nudge * 3.4;
         remaining -= nudge;
       } else {
-        // If current direction leads into a wall before reaching center, snap to center and choose
         if (!isWalkableAt(maze, nextCol, nextRow) && distToCenter < 0) {
           amos.x = centerX;
           amos.y = centerY;
+          if (!playerDistMap) {
+            playerDistMap = computeDistanceMap(maze, playerTile);
+          }
           amos.dir = chooseAmosNextDirection(
             amos,
             maze,
@@ -485,14 +531,12 @@ function handleCaughtByAmos(state: GameState, catcher: AmosEntity): void {
     return;
   }
 
-  // Rewind Jiaqi to 3 seconds ago
   const rewindTarget = getPositionThreeSecondsAgo(state);
   player.x = rewindTarget.x;
   player.y = rewindTarget.y;
   player.dir = rewindTarget.dir;
   player.invulnTimer = INVULN_AFTER_HIT;
 
-  // Reset history to the rewound anchor so subsequent rewinds don't jump back forward
   state.history = [
     {
       time: state.elapsedTime,
@@ -502,7 +546,6 @@ function handleCaughtByAmos(state: GameState, catcher: AmosEntity): void {
     },
   ];
 
-  // Brief pause on the catching Amos so it doesn't stick on top of Jiaqi
   catcher.stunTimer = 0.75;
   catcher.dir = OPPOSITE_DIR[catcher.dir];
 
@@ -529,15 +572,10 @@ function updateParticles(state: GameState, dt: number): void {
   }
 }
 
-/**
- * Advances the entire game simulation by rawDt seconds (clamped <= 0.05s).
- * Returns array of discrete sound/feedback events fired during this frame.
- */
 export function stepGame(state: GameState, input: InputState, rawDt: number): GameEventType[] {
   state.events.length = 0;
   const dt = Math.min(Math.max(rawDt, 0), 0.05);
 
-  // Decay screen shake & update particles even during hitstop/title
   state.shakeTrauma = Math.max(0, state.shakeTrauma - dt * 2.2);
   updateParticles(state, dt);
 
@@ -565,6 +603,9 @@ export function stepGame(state: GameState, input: InputState, rawDt: number): Ga
   if (state.player.invulnTimer > 0) {
     state.player.invulnTimer = Math.max(0, state.player.invulnTimer - dt);
   }
+  if (state.player.energyBoostTimer > 0) {
+    state.player.energyBoostTimer = Math.max(0, state.player.energyBoostTimer - dt);
+  }
   if (state.lockedBumpCooldown > 0) {
     state.lockedBumpCooldown = Math.max(0, state.lockedBumpCooldown - dt);
   }
@@ -588,8 +629,8 @@ export function stepGame(state: GameState, input: InputState, rawDt: number): Ga
     }
   }
 
-  // 2. Move map beneath Jiaqi & record position history
-  movePlayerOnMap(state, input, dt);
+  // 2. Move Jiaqi directly across the maze & drain stamina while moving
+  movePlayer(state, input, dt);
   recordPlayerHistory(state);
   revealFogAroundPlayer(state);
 
@@ -604,7 +645,8 @@ export function stepGame(state: GameState, input: InputState, rawDt: number): Ga
       state.events.push('key_pickup');
       if (state.keysCollected >= state.keys.length) {
         state.events.push('exit_unlock');
-        pushToast(state, '已集齊三把鑰匙！快前往右下角校園出口！', 'unlock', 3.4);
+        const exitName = state.stage === 2 ? '回家的大門' : '校園出口';
+        pushToast(state, `已集齊三把鑰匙！快前往右下角${exitName}！`, 'unlock', 3.4);
       } else {
         pushToast(
           state,
@@ -616,7 +658,35 @@ export function stepGame(state: GameState, input: InputState, rawDt: number): Ga
     }
   }
 
-  // 4. Check Exit arrival
+  // 4. Check Collectible Item pickups (Heart, Chocolate, Energy Drink)
+  for (const item of state.items) {
+    if (item.collected) continue;
+    const dist = Math.hypot(state.player.x - (item.col + 0.5), state.player.y - (item.row + 0.5));
+    if (dist < 0.6) {
+      item.collected = true;
+      if (item.kind === 'heart') {
+        state.player.hp = Math.min(state.player.maxHp, state.player.hp + HEART_HEAL_AMOUNT);
+        spawnParticles(state, item.col + 0.5, item.row + 0.5, 14, '#F43F5E', 2.5);
+        pushToast(state, HEART_TOAST_MESSAGE, 'heal', 2.6);
+        state.events.push('heart_pickup');
+      } else if (item.kind === 'chocolate') {
+        state.player.stamina = Math.min(
+          state.player.maxStamina,
+          state.player.stamina + CHOCOLATE_STAMINA_AMOUNT
+        );
+        spawnParticles(state, item.col + 0.5, item.row + 0.5, 12, '#8B5A2B', 2.2);
+        pushToast(state, CHOCOLATE_TOAST_MESSAGE, 'key', 2.4);
+        state.events.push('chocolate_pickup');
+      } else if (item.kind === 'energy') {
+        state.player.energyBoostTimer = ENERGY_BOOST_DURATION;
+        spawnParticles(state, item.col + 0.5, item.row + 0.5, 18, '#38BDF8', 3.1);
+        pushToast(state, ENERGY_TOAST_MESSAGE, 'boost', 3.2);
+        state.events.push('energy_pickup');
+      }
+    }
+  }
+
+  // 5. Check Exit arrival
   const exitDist = Math.hypot(
     state.player.x - (state.maze.exitTile.col + 0.5),
     state.player.y - (state.maze.exitTile.row + 0.5)
@@ -643,10 +713,10 @@ export function stepGame(state: GameState, input: InputState, rawDt: number): Ga
     }
   }
 
-  // 5. Update 3 Amos entities
+  // 6. Update 3 Amos entities
   updateAmosEntities(state, dt);
 
-  // 6. Check Amos collision with Jiaqi
+  // 7. Check Amos collision with Jiaqi
   if (state.player.invulnTimer <= 0) {
     for (const amos of state.amosList) {
       const dist = Math.hypot(state.player.x - amos.x, state.player.y - amos.y);
@@ -669,8 +739,15 @@ export function extractHudSnapshot(state: GameState): HudSnapshot {
   return {
     screen: state.screen,
     outcome: state.outcome,
+    stage: state.stage,
     hp: state.player.hp,
     maxHp: state.player.maxHp,
+    stamina: Math.round(state.player.stamina),
+    maxStamina: state.player.maxStamina,
+    speedMultiplier: Number(
+      computePlayerSpeedMultiplier(state.player.stamina, state.player.energyBoostTimer).toFixed(2)
+    ),
+    energyBoostTimer: Math.ceil(state.player.energyBoostTimer),
     keysCollected: state.keysCollected,
     totalKeys: state.keys.length,
     chasePhase: state.chasePhase,

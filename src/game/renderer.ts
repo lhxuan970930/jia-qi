@@ -1,28 +1,99 @@
 import { VISION_RADIUS_TILES } from './engine';
 import { isWalkableTile } from './maze';
 import {
-  createCampusTileAtlas,
+  createTileAtlasForStage,
   drawAmosPixelSprite,
   drawJiaqiPixelSprite,
+  drawPixelChocolate,
+  drawPixelEnergyDrink,
+  drawPixelHeart,
   drawPixelKey,
   getTileCanvas,
   TileAtlas,
 } from './sprites';
-import { AmosEntity, Direction, GameState } from './types';
+import { AmosEntity, Direction, GameState, StageId } from './types';
 
-export const TILE_PX = 52;
+interface BoardLayout {
+  tilePx: number;
+  originX: number;
+  originY: number;
+  worldW: number;
+  worldH: number;
+}
+
+/**
+ * Computes a 100% stationary maze rectangle fitted cleanly into the viewport so the walls NEVER move —
+ * only Jiaqi and Amos move across the corridors on desktop, tablet, and mobile!
+ */
+export function computeStationaryBoardLayout(
+  viewW: number,
+  viewH: number,
+  mazeCols: number,
+  mazeRows: number,
+  hasTouchJoystick: boolean
+): BoardLayout {
+  const isPortrait = viewH > viewW;
+
+  let padLeft = 16;
+  let padRight = 16;
+  let padTop = 16;
+  let padBottom = 16;
+
+  if (isPortrait) {
+    // Phones & portrait tablets (e.g. 390x844, 768x1024): HUD at top, joystick at bottom
+    padLeft = viewW < 500 ? 8 : 16;
+    padRight = viewW < 500 ? 8 : 16;
+    padTop = viewW < 500 ? 174 : 200;
+    padBottom = hasTouchJoystick ? 156 : 20;
+  } else if (viewW >= 960) {
+    // Landscape tablets (1024x768, 1180x820, 1366x1024) & desktop (1440x900):
+    // Reserve dedicated side columns so top-left minimap, bottom-left joystick, and top-right HUD never cover the maze
+    padLeft = viewW < 1120 ? 156 : 216;
+    padRight = viewW < 1120 ? 228 : 258;
+    padTop = 20;
+    padBottom = 20;
+  } else {
+    // Compact landscape phones (< 960px wide)
+    padLeft = hasTouchJoystick ? 148 : 136;
+    padRight = 192;
+    padTop = 12;
+    padBottom = 12;
+  }
+
+  const availW = Math.max(200, viewW - padLeft - padRight);
+  const availH = Math.max(150, viewH - padTop - padBottom);
+
+  const rawTile = Math.floor(Math.min(availW / mazeCols, availH / mazeRows));
+  const tilePx = Math.max(12, Math.min(46, rawTile));
+
+  const worldW = mazeCols * tilePx;
+  const worldH = mazeRows * tilePx;
+
+  const originX = Math.floor(padLeft + (availW - worldW) / 2);
+  const originY = Math.floor(padTop + (availH - worldH) / 2);
+
+  return { tilePx, originX, originY, worldW, worldH };
+}
 
 export class CampusRenderer {
-  private atlas: TileAtlas;
+  private atlases: Record<StageId, TileAtlas>;
   private jiaqiBuf: HTMLCanvasElement;
   private jiaqiCtx: CanvasRenderingContext2D;
   private amosBuf: HTMLCanvasElement;
   private amosCtx: CanvasRenderingContext2D;
-  private fogBuf: HTMLCanvasElement;
-  private fogCtx: CanvasRenderingContext2D;
+
+  // Pre-baked circular radial white mist buffer centered around Jiaqi's moving screen position
+  private fogRingBuf: HTMLCanvasElement;
+  private fogRingCtx: CanvasRenderingContext2D;
+  private fogRingStage: StageId | null = null;
+  private fogRingTilePx = 0;
+  private fogRingSize = 0;
 
   constructor() {
-    this.atlas = createCampusTileAtlas();
+    this.atlases = {
+      1: createTileAtlasForStage(1),
+      2: createTileAtlasForStage(2),
+    };
 
     this.jiaqiBuf = document.createElement('canvas');
     this.jiaqiBuf.width = 16;
@@ -36,10 +107,8 @@ export class CampusRenderer {
     this.amosCtx = this.amosBuf.getContext('2d')!;
     this.amosCtx.imageSmoothingEnabled = false;
 
-    this.fogBuf = document.createElement('canvas');
-    this.fogBuf.width = 320;
-    this.fogBuf.height = 200;
-    this.fogCtx = this.fogBuf.getContext('2d')!;
+    this.fogRingBuf = document.createElement('canvas');
+    this.fogRingCtx = this.fogRingBuf.getContext('2d')!;
   }
 
   private getWalkFrame(moving: boolean, walkCycle: number): number {
@@ -50,133 +119,203 @@ export class CampusRenderer {
     return 0;
   }
 
-  private fogCacheW = 0;
-  private fogCacheH = 0;
+  private getFogColor(stage: StageId): { solid: string; rgb: string } {
+    return stage === 2
+      ? { solid: '#F7EFE6', rgb: '247, 239, 230' }
+      : { solid: '#F7F5F0', rgb: '247, 245, 240' };
+  }
 
-  private ensureFogOverlayCache(width: number, height: number): void {
-    const targetW = Math.max(1, Math.floor(width / 2));
-    const targetH = Math.max(1, Math.floor(height / 2));
-    if (this.fogCacheW === targetW && this.fogCacheH === targetH) return;
+  private ensureFogRingCache(stage: StageId, tilePx: number): void {
+    const outerR = Math.max(24, Math.ceil(tilePx * (VISION_RADIUS_TILES + 1.1)));
+    const size = outerR * 2;
+    if (this.fogRingStage === stage && this.fogRingTilePx === tilePx && this.fogRingSize === size) {
+      return;
+    }
 
-    this.fogCacheW = targetW;
-    this.fogCacheH = targetH;
-    this.fogBuf.width = targetW;
-    this.fogBuf.height = targetH;
+    this.fogRingStage = stage;
+    this.fogRingTilePx = tilePx;
+    this.fogRingSize = size;
+    this.fogRingBuf.width = size;
+    this.fogRingBuf.height = size;
 
-    const cx = targetW / 2;
-    const cy = targetH / 2;
-    const innerR = (TILE_PX * (VISION_RADIUS_TILES - 0.85)) / 2;
-    const outerR = (TILE_PX * (VISION_RADIUS_TILES + 1.15)) / 2;
+    const cx = outerR;
+    const cy = outerR;
+    const innerR = Math.max(8, tilePx * (VISION_RADIUS_TILES - 0.9));
+    const { rgb } = this.getFogColor(stage);
 
-    const fctx = this.fogCtx;
-    fctx.clearRect(0, 0, targetW, targetH);
-    const fogGrad = fctx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
-    fogGrad.addColorStop(0, 'rgba(250, 248, 243, 0)');
-    fogGrad.addColorStop(0.55, 'rgba(250, 248, 243, 0.24)');
-    fogGrad.addColorStop(0.84, 'rgba(248, 246, 241, 0.58)');
-    fogGrad.addColorStop(1, 'rgba(247, 245, 240, 0.72)');
-    fctx.fillStyle = fogGrad;
-    fctx.fillRect(0, 0, targetW, targetH);
+    const fctx = this.fogRingCtx;
+    fctx.clearRect(0, 0, size, size);
+    const grad = fctx.createRadialGradient(cx, cy, innerR, cx, cy, outerR);
+    grad.addColorStop(0, `rgba(${rgb}, 0)`);
+    grad.addColorStop(0.55, `rgba(${rgb}, 0.16)`);
+    grad.addColorStop(0.84, `rgba(${rgb}, 0.28)`);
+    grad.addColorStop(1, `rgba(${rgb}, 0)`);
+    fctx.fillStyle = grad;
+    fctx.fillRect(0, 0, size, size);
   }
 
   /**
-   * Renders the full-viewport cozy pixel campus world.
-   * Crucially, Jiaqi stays anchored at the exact center of the viewport,
-   * while the entire campus maze, keys, exit, and Amos scroll beneath her!
+   * Renders the full stationary maze where walls NEVER shift — Jiaqi and Amos move freely
+   * inside the fixed campus / after-school maze across desktop, tablet, and mobile viewports.
    */
   public renderMainViewport(
     ctx: CanvasRenderingContext2D,
     width: number,
     height: number,
     state: GameState,
-    nowSec: number
+    nowSec: number,
+    hasTouchJoystick = false
   ): void {
     ctx.imageSmoothingEnabled = false;
 
-    // Soft warm-white mist backdrop beyond maze boundaries
-    ctx.fillStyle = '#F6F3EC';
-    ctx.fillRect(0, 0, width, height);
-
-    const { maze, player, keys, amosList, explored } = state;
+    const { maze, player, keys, items, amosList, explored, stage } = state;
+    const atlas = this.atlases[stage];
     const isTitle = state.screen === 'title';
     const exitUnlocked = state.keysCollected >= keys.length;
+    const fogColor = this.getFogColor(stage);
 
-    // Decaying trauma^2 camera shake on hit
-    const shakeMag = state.shakeTrauma * state.shakeTrauma * 12;
+    ctx.fillStyle = fogColor.solid;
+    ctx.fillRect(0, 0, width, height);
+
+    const layout = computeStationaryBoardLayout(
+      width,
+      height,
+      maze.width,
+      maze.height,
+      !isTitle && hasTouchJoystick
+    );
+    const { tilePx, worldW, worldH } = layout;
+
+    const shakeMag = state.shakeTrauma * state.shakeTrauma * Math.max(5, tilePx * 0.22);
     const shakeX = shakeMag > 0.2 ? Math.sin(nowSec * 67) * shakeMag : 0;
     const shakeY = shakeMag > 0.2 ? Math.cos(nowSec * 53) * shakeMag : 0;
 
-    // World origin: map shifts so player is ALWAYS dead center!
-    const centerX = Math.floor(width / 2);
-    const centerY = Math.floor(height / 2);
-    // On title screen, gently drift camera slightly around the sunlit campus courtyard
-    const titlePanX = isTitle ? Math.sin(nowSec * 0.35) * 42 : 0;
-    const titlePanY = isTitle ? Math.cos(nowSec * 0.28) * 24 : 0;
-    const worldOriginX = Math.round(centerX - player.x * TILE_PX + shakeX + titlePanX);
-    const worldOriginY = Math.round(centerY - player.y * TILE_PX + shakeY + titlePanY);
+    // Stationary maze origin (only shakes briefly on hit; never scrolls with player movement!)
+    const worldOriginX = layout.originX + Math.round(shakeX);
+    const worldOriginY = layout.originY + Math.round(shakeY);
 
-    // Visible tile bounds
-    const startCol = Math.max(0, Math.floor(-worldOriginX / TILE_PX) - 1);
-    const endCol = Math.min(maze.width - 1, Math.ceil((width - worldOriginX) / TILE_PX) + 1);
-    const startRow = Math.max(0, Math.floor(-worldOriginY / TILE_PX) - 1);
-    const endRow = Math.min(maze.height - 1, Math.ceil((height - worldOriginY) / TILE_PX) + 1);
+    const playerScreenX = Math.round(worldOriginX + player.x * tilePx);
+    const playerScreenY = Math.round(worldOriginY + player.y * tilePx);
 
-    // 1. Draw Campus Map Tiles
-    for (let row = startRow; row <= endRow; row++) {
-      for (let col = startCol; col <= endCol; col++) {
+    // Crisp stationary board frame so the fixed campus maze boundaries are always anchored on screen
+    if (!isTitle) {
+      ctx.fillStyle = stage === 2 ? '#EFE2D3' : '#EBE4D6';
+      ctx.fillRect(worldOriginX - 4, worldOriginY - 4, worldW + 8, worldH + 8);
+      ctx.strokeStyle = stage === 2 ? '#7C4D35' : '#5C4432';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(worldOriginX - 3, worldOriginY - 3, worldW + 6, worldH + 6);
+    }
+
+    // 1. Draw Campus / After-School Map Tiles
+    const visSkipSq = (VISION_RADIUS_TILES + 1.25) ** 2;
+    for (let row = 0; row < maze.height; row++) {
+      for (let col = 0; col < maze.width; col++) {
         const idx = row * maze.width + col;
         if (!isTitle) {
           const dx = col + 0.5 - player.x;
           const dy = row + 0.5 - player.y;
-          if (explored[idx] === 0 && dx * dx + dy * dy > (VISION_RADIUS_TILES + 1.2) ** 2) {
+          if (explored[idx] === 0 && dx * dx + dy * dy > visSkipSq) {
             continue;
           }
         }
 
-        const tileImg = getTileCanvas(this.atlas, maze.tiles[idx], exitUnlocked);
+        const tileImg = getTileCanvas(atlas, maze.tiles[idx], exitUnlocked);
         ctx.drawImage(
           tileImg,
-          worldOriginX + col * TILE_PX,
-          worldOriginY + row * TILE_PX,
-          TILE_PX,
-          TILE_PX
+          worldOriginX + col * tilePx,
+          worldOriginY + row * tilePx,
+          tilePx,
+          tilePx
         );
       }
     }
 
-    // Subtle sunlit exit beacon pulse when unlocked
+    // Glowing exit beacon when unlocked
     if (exitUnlocked) {
-      const ex = worldOriginX + (maze.exitTile.col + 0.5) * TILE_PX;
-      const ey = worldOriginY + (maze.exitTile.row + 0.5) * TILE_PX;
-      const pulse = 0.25 + 0.15 * Math.sin(nowSec * 5);
-      ctx.fillStyle = `rgba(74, 222, 128, ${pulse.toFixed(2)})`;
+      const ex = worldOriginX + (maze.exitTile.col + 0.5) * tilePx;
+      const ey = worldOriginY + (maze.exitTile.row + 0.5) * tilePx;
+      const pulse = 0.24 + 0.14 * Math.sin(nowSec * 5);
+      ctx.fillStyle =
+        stage === 2
+          ? `rgba(251, 191, 36, ${pulse.toFixed(2)})`
+          : `rgba(74, 222, 128, ${pulse.toFixed(2)})`;
       ctx.beginPath();
-      ctx.arc(ex, ey, TILE_PX * 0.65, 0, Math.PI * 2);
+      ctx.arc(ex, ey, tilePx * 0.65, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // 2. Draw Uncollected Golden Keys (if inside explored/visible area)
+    // 2. Draw Uncollected Golden Keys
+    const itemScale = Math.max(0.85, (tilePx / 44) * 2.0);
+    const keyScale = Math.max(0.95, (tilePx / 44) * 2.3);
+
     for (const key of keys) {
       if (key.collected) continue;
       const kIdx = key.row * maze.width + key.col;
       const dist = Math.hypot(key.col + 0.5 - player.x, key.row + 0.5 - player.y);
       if (!isTitle && explored[kIdx] === 0 && dist > VISION_RADIUS_TILES + 0.8) continue;
 
-      const kx = worldOriginX + key.col * TILE_PX;
-      const ky = worldOriginY + key.row * TILE_PX;
-      const bob = Math.sin(nowSec * 4.2 + key.bobOffset) * 4;
+      const kx = worldOriginX + key.col * tilePx;
+      const ky = worldOriginY + key.row * tilePx;
+      const bob = Math.sin(nowSec * 4.2 + key.bobOffset) * Math.max(1.5, tilePx * 0.08);
 
-      // Ground shadow
       ctx.fillStyle = 'rgba(74, 55, 40, 0.22)';
       ctx.beginPath();
-      ctx.ellipse(kx + TILE_PX * 0.5, ky + TILE_PX * 0.72, 10, 4, 0, 0, Math.PI * 2);
+      ctx.ellipse(
+        kx + tilePx * 0.5,
+        ky + tilePx * 0.76,
+        tilePx * 0.2,
+        tilePx * 0.08,
+        0,
+        0,
+        Math.PI * 2
+      );
       ctx.fill();
 
-      // Pixel key
-      drawPixelKey(ctx, kx + 4, ky + 6 + bob, 3);
+      drawPixelKey(
+        ctx,
+        kx + (tilePx - 16 * keyScale) / 2,
+        ky + (tilePx - 16 * keyScale) / 2 + bob,
+        keyScale
+      );
     }
 
-    // 3. Collect & depth-sort characters (Jiaqi + 3 Amos) by Y so overlaps look 2.5D natural
+    // 3. Draw Collectible Items (Hearts, Chocolates, Energy Drinks)
+    for (const item of items) {
+      if (item.collected) continue;
+      const iIdx = item.row * maze.width + item.col;
+      const dist = Math.hypot(item.col + 0.5 - player.x, item.row + 0.5 - player.y);
+      if (!isTitle && explored[iIdx] === 0 && dist > VISION_RADIUS_TILES + 0.8) continue;
+
+      const ix = worldOriginX + item.col * tilePx;
+      const iy = worldOriginY + item.row * tilePx;
+      const bob = Math.sin(nowSec * 3.8 + item.bobOffset) * Math.max(1.2, tilePx * 0.07);
+
+      ctx.fillStyle = 'rgba(74, 55, 40, 0.2)';
+      ctx.beginPath();
+      ctx.ellipse(
+        ix + tilePx * 0.5,
+        iy + tilePx * 0.78,
+        tilePx * 0.18,
+        tilePx * 0.07,
+        0,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+
+      const drawX = ix + (tilePx - 16 * itemScale) / 2;
+      const drawY = iy + (tilePx - 16 * itemScale) / 2 + bob;
+
+      if (item.kind === 'heart') {
+        drawPixelHeart(ctx, drawX, drawY, itemScale);
+      } else if (item.kind === 'chocolate') {
+        drawPixelChocolate(ctx, drawX, drawY, itemScale);
+      } else {
+        drawPixelEnergyDrink(ctx, drawX, drawY, itemScale);
+      }
+    }
+
+    // 4. Depth-sort characters (Jiaqi + 3 Amos) by Y
     type DrawActor =
       | { kind: 'jiaqi'; y: number }
       | { kind: 'amos'; y: number; amos: AmosEntity };
@@ -190,35 +329,57 @@ export class CampusRenderer {
     }
     actors.sort((a, b) => a.y - b.y);
 
+    const charW = Math.max(18, Math.round(tilePx * 0.96));
+    const jiaqiH = Math.round(charW * 1.5);
+    const amosH = Math.round(charW * 1.62);
+    const footOffset = Math.round(tilePx * 0.32);
+
     for (const actor of actors) {
       if (actor.kind === 'jiaqi') {
         const jFrame = this.getWalkFrame(player.moving, player.walkCycle);
         drawJiaqiPixelSprite(this.jiaqiCtx, player.dir as Direction, jFrame);
 
-        const drawW = 48;
-        const drawH = 72;
-        const jScreenX = isTitle ? Math.round(worldOriginX + player.x * TILE_PX) : centerX;
-        const jScreenY = isTitle ? Math.round(worldOriginY + player.y * TILE_PX) : centerY;
-        const pxX = jScreenX - drawW / 2 + Math.round(shakeX * 0.35);
-        const pxY = jScreenY - drawH + 16 + Math.round(shakeY * 0.35);
+        const pxX = Math.round(playerScreenX - charW / 2);
+        const pxY = Math.round(playerScreenY - jiaqiH + footOffset);
 
-        // Soft oval shadow under Jiaqi
-        ctx.fillStyle = 'rgba(62, 46, 36, 0.28)';
-        ctx.beginPath();
-        ctx.ellipse(jScreenX, jScreenY + 13, 14, 6, 0, 0, Math.PI * 2);
-        ctx.fill();
-
-        // Invulnerability blink after rewind
-        const blinkOff = player.invulnTimer > 0 && Math.floor(nowSec * 14) % 2 === 0;
-        if (!blinkOff) {
-          ctx.drawImage(this.jiaqiBuf, pxX, pxY, drawW, drawH);
+        if (player.energyBoostTimer > 0) {
+          const auraPulse = 0.28 + 0.14 * Math.sin(nowSec * 9);
+          ctx.fillStyle = `rgba(56, 189, 248, ${auraPulse.toFixed(2)})`;
+          ctx.beginPath();
+          ctx.ellipse(
+            playerScreenX,
+            playerScreenY + tilePx * 0.22,
+            tilePx * 0.42,
+            tilePx * 0.2,
+            0,
+            0,
+            Math.PI * 2
+          );
+          ctx.fill();
         }
 
-        // Brief warm-red flash on damage
+        ctx.fillStyle = 'rgba(62, 46, 36, 0.28)';
+        ctx.beginPath();
+        ctx.ellipse(
+          playerScreenX,
+          playerScreenY + tilePx * 0.25,
+          tilePx * 0.27,
+          tilePx * 0.11,
+          0,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+
+        const blinkOff = player.invulnTimer > 0 && Math.floor(nowSec * 14) % 2 === 0;
+        if (!blinkOff) {
+          ctx.drawImage(this.jiaqiBuf, pxX, pxY, charW, jiaqiH);
+        }
+
         if (player.hitFlashTimer > 0) {
           ctx.fillStyle = `rgba(255, 110, 95, ${(player.hitFlashTimer * 2.2).toFixed(2)})`;
           ctx.beginPath();
-          ctx.arc(jScreenX, jScreenY - 12, 26, 0, Math.PI * 2);
+          ctx.arc(playerScreenX, playerScreenY - tilePx * 0.2, tilePx * 0.5, 0, Math.PI * 2);
           ctx.fill();
         }
       } else {
@@ -232,145 +393,159 @@ export class CampusRenderer {
           state.chasePhase === 'retreat'
         );
 
-        const sx = worldOriginX + amos.x * TILE_PX;
-        const sy = worldOriginY + amos.y * TILE_PX;
-        const drawW = 48;
-        const drawH = 78; // Visibly taller (175cm vs 160cm!)
+        const sx = Math.round(worldOriginX + amos.x * tilePx);
+        const sy = Math.round(worldOriginY + amos.y * tilePx);
 
-        // Soft shadow under Amos
         ctx.fillStyle = 'rgba(42, 32, 28, 0.3)';
         ctx.beginPath();
-        ctx.ellipse(sx, sy + 14, 15, 6, 0, 0, Math.PI * 2);
+        ctx.ellipse(
+          sx,
+          sy + tilePx * 0.27,
+          tilePx * 0.3,
+          tilePx * 0.12,
+          0,
+          0,
+          Math.PI * 2
+        );
         ctx.fill();
 
         ctx.drawImage(
           this.amosBuf,
-          Math.round(sx - drawW / 2),
-          Math.round(sy - drawH + 16),
-          drawW,
-          drawH
+          Math.round(sx - charW / 2),
+          Math.round(sy - amosH + footOffset),
+          charW,
+          amosH
         );
 
-        // Subtle pixel nameplate floating cleanly above Amos
-        const tag = amos.id === 1 ? 'Amos①' : amos.id === 2 ? 'Amos②' : 'Amos③';
-        ctx.font = 'bold 11px "Noto Sans TC", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillStyle = 'rgba(28, 22, 18, 0.74)';
-        ctx.fillRect(Math.round(sx - 23), Math.round(sy - drawH + 1), 46, 14);
-        ctx.fillStyle = state.chasePhase === 'retreat' ? '#93D5FF' : '#FFF7EB';
-        ctx.fillText(tag, Math.round(sx), Math.round(sy - drawH + 12));
+        if (tilePx >= 24) {
+          const tag = amos.id === 1 ? 'Amos①' : amos.id === 2 ? 'Amos②' : 'Amos③';
+          ctx.font = 'bold 10px "Noto Sans TC", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = 'rgba(28, 22, 18, 0.76)';
+          ctx.fillRect(Math.round(sx - 21), Math.round(sy - amosH + footOffset - 14), 42, 13);
+          ctx.fillStyle = state.chasePhase === 'retreat' ? '#93D5FF' : '#FFF7EB';
+          ctx.fillText(tag, sx, Math.round(sy - amosH + footOffset - 4));
+        }
       }
     }
 
-    // 4. Pooled Particles (keys, hits, rewind sparkles)
+    // 5. Pooled Particles
     for (let i = 0; i < state.particles.length; i++) {
       const p = state.particles[i];
       if (!p.active) continue;
       const alpha = Math.max(0, p.life / p.maxLife);
       ctx.globalAlpha = alpha;
       ctx.fillStyle = p.color;
-      const pxPos = Math.round(worldOriginX + p.x * TILE_PX);
-      const pyPos = Math.round(worldOriginY + p.y * TILE_PX);
-      ctx.fillRect(pxPos - p.size / 2, pyPos - p.size / 2, p.size, p.size);
+      const pxPos = Math.round(worldOriginX + p.x * tilePx);
+      const pyPos = Math.round(worldOriginY + p.y * tilePx);
+      const pSize = Math.max(2, Math.round((p.size * tilePx) / 44));
+      ctx.fillRect(pxPos - pSize / 2, pyPos - pSize / 2, pSize, pSize);
     }
     ctx.globalAlpha = 1;
 
-    // 5. White Fog of War Layer (skipped for warm sunlit full campus showcase on title screen)
+    // 6. White Fog of War centered on Jiaqi's moving screen position!
     if (!isTitle) {
       this.renderWhiteFogOfWar(
         ctx,
         width,
         height,
         state,
+        tilePx,
         worldOriginX,
         worldOriginY,
-        centerX,
-        centerY,
-        startCol,
-        endCol,
-        startRow,
-        endRow,
+        playerScreenX,
+        playerScreenY,
         nowSec
       );
     }
 
-    // 6. Subtle peripheral low-HP border tint (<= 15 HP) using fast rects instead of radial gradient
+    // 7. Low-HP subtle peripheral border pulse
     if (state.screen === 'playing' && player.hp <= 15 && player.hp > 0) {
       const pulse = 0.14 + 0.08 * Math.sin(nowSec * 5.5);
       ctx.strokeStyle = `rgba(210, 52, 42, ${pulse.toFixed(2)})`;
-      ctx.lineWidth = 28;
+      ctx.lineWidth = 20;
       ctx.strokeRect(0, 0, width, height);
     }
   }
 
   private renderWhiteFogOfWar(
     ctx: CanvasRenderingContext2D,
-    width: number,
-    height: number,
+    _width: number,
+    _height: number,
     state: GameState,
+    tilePx: number,
     worldOriginX: number,
     worldOriginY: number,
-    centerX: number,
-    centerY: number,
-    startCol: number,
-    endCol: number,
-    startRow: number,
-    endRow: number,
+    playerScreenX: number,
+    playerScreenY: number,
     nowSec: number
   ): void {
-    const { maze, explored, player } = state;
+    const { maze, explored, player, stage } = state;
+    const { solid, rgb } = this.getFogColor(stage);
+    const worldW = maze.width * tilePx;
+    const worldH = maze.height * tilePx;
 
-    // Step A: Per-tile fog veil for explored-vs-unexplored tiles outside the immediate bright circle
-    for (let row = startRow; row <= endRow; row++) {
-      for (let col = startCol; col <= endCol; col++) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(worldOriginX, worldOriginY, worldW, worldH);
+    ctx.clip();
+
+    // Unexplored tiles stay covered in white fog; already-explored walls & corridors stay
+    // clearly visible beneath a light translucent veil so the stationary maze never looks like it moves!
+    for (let row = 0; row < maze.height; row++) {
+      for (let col = 0; col < maze.width; col++) {
         const idx = row * maze.width + col;
         const dx = col + 0.5 - player.x;
         const dy = row + 0.5 - player.y;
         const dist = Math.hypot(dx, dy);
 
-        const tx = worldOriginX + col * TILE_PX;
-        const ty = worldOriginY + row * TILE_PX;
+        const tx = worldOriginX + col * tilePx;
+        const ty = worldOriginY + row * tilePx;
 
         if (explored[idx] === 0) {
-          // Completely unexplored -> dense warm white campus mist
-          ctx.fillStyle = '#F7F5F0';
-          ctx.fillRect(tx, ty, TILE_PX + 1, TILE_PX + 1);
-        } else if (dist > VISION_RADIUS_TILES - 0.3) {
-          // Previously explored tile outside immediate sightline -> soft translucent white mist veil
-          const t = Math.min(1, (dist - (VISION_RADIUS_TILES - 0.3)) / 1.5);
-          const alpha = 0.55 * t;
-          ctx.fillStyle = `rgba(247, 245, 240, ${alpha.toFixed(2)})`;
-          ctx.fillRect(tx, ty, TILE_PX + 1, TILE_PX + 1);
+          ctx.fillStyle = solid;
+          ctx.fillRect(tx, ty, tilePx + 1, tilePx + 1);
+        } else if (dist > VISION_RADIUS_TILES - 0.25) {
+          const t = Math.min(1, (dist - (VISION_RADIUS_TILES - 0.25)) / 1.4);
+          const alpha = 0.34 * t;
+          ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(2)})`;
+          ctx.fillRect(tx, ty, tilePx + 1, tilePx + 1);
         }
       }
     }
 
-    // Step B: Fast blitted pre-cached radial white mist ring around Jiaqi's clear central vision window
-    this.ensureFogOverlayCache(width, height);
+    // Soft feathered white mist ring around Jiaqi's active vision boundary
+    this.ensureFogRingCache(stage, tilePx);
+    const half = this.fogRingSize / 2;
+    const rx = Math.round(playerScreenX - half);
+    const ry = Math.round(playerScreenY - half);
     ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(this.fogBuf, 0, 0, width, height);
+    ctx.drawImage(this.fogRingBuf, rx, ry, this.fogRingSize, this.fogRingSize);
     ctx.imageSmoothingEnabled = false;
 
-    // Step C: Gentle drifting cozy white pixel mist wisps around the fog edge
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.44)';
-    const outerR = TILE_PX * (VISION_RADIUS_TILES + 1.0);
+    // Gentle pixel mist wisps around the fog edge
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.36)';
+    const outerR = tilePx * (VISION_RADIUS_TILES + 0.85);
+    const puffScale = Math.max(0.45, tilePx / 44);
     const drift = nowSec * 14;
     for (let i = 0; i < 8; i++) {
       const angle = (i / 8) * Math.PI * 2 + nowSec * 0.08;
-      const distR = outerR * (0.86 + 0.16 * Math.sin(i * 2.3 + nowSec * 0.5));
-      const mx = Math.round(centerX + Math.cos(angle) * distR + Math.sin(drift * 0.06 + i) * 16);
-      const my = Math.round(centerY + Math.sin(angle) * distR);
-      ctx.fillRect(mx - 22, my - 6, 44, 12);
-      ctx.fillRect(mx - 14, my - 11, 28, 5);
-      ctx.fillRect(mx - 12, my + 6, 24, 5);
+      const distR = outerR * (0.86 + 0.14 * Math.sin(i * 2.3 + nowSec * 0.5));
+      const mx = Math.round(
+        playerScreenX + Math.cos(angle) * distR + Math.sin(drift * 0.06 + i) * 10 * puffScale
+      );
+      const my = Math.round(playerScreenY + Math.sin(angle) * distR);
+      const w1 = Math.round(36 * puffScale);
+      const h1 = Math.round(9 * puffScale);
+      ctx.fillRect(mx - w1 / 2, my - h1 / 2, w1, h1);
     }
+
+    ctx.restore();
   }
 
   /**
    * Renders the Top-Left Rectangular Black Minimap:
-   * - Pitch-black background (#0B0D12)
-   * - Explored area progressively expands as Jiaqi uncovers the map
-   * - Shows ONLY Jiaqi's position, the 3 Amos positions, the 3 Keys, and the Exit gate!
+   * Shows ONLY Jiaqi, 3 Amos, 3 Keys, Exit, and progressively expanding explored corridors!
    */
   public renderMinimap(
     ctx: CanvasRenderingContext2D,
@@ -382,7 +557,6 @@ export class CampusRenderer {
     const { maze, explored, player, amosList, keys } = state;
     ctx.imageSmoothingEnabled = false;
 
-    // Solid rectangular black base
     ctx.fillStyle = '#090B10';
     ctx.fillRect(0, 0, width, height);
 
@@ -391,7 +565,6 @@ export class CampusRenderer {
     const cellW = (width - padX * 2) / maze.width;
     const cellH = (height - padY * 2) / maze.height;
 
-    // 1. Progressive explored terrain (unexplored stays pure pitch black)
     for (let row = 0; row < maze.height; row++) {
       for (let col = 0; col < maze.width; col++) {
         const idx = row * maze.width + col;
@@ -408,7 +581,6 @@ export class CampusRenderer {
       }
     }
 
-    // 2. Exit Gate marker (Always visible on minimap!)
     const exitUnlocked = state.keysCollected >= keys.length;
     const ex = padX + (maze.exitTile.col + 0.5) * cellW;
     const ey = padY + (maze.exitTile.row + 0.5) * cellH;
@@ -419,7 +591,6 @@ export class CampusRenderer {
     ctx.lineWidth = 1;
     ctx.strokeRect(Math.round(ex - 4) + 0.5, Math.round(ey - 4) + 0.5, 7, 7);
 
-    // 3. Three Keys markers (Uncollected keys always visible on minimap!)
     for (const key of keys) {
       if (key.collected) continue;
       const kx = padX + (key.col + 0.5) * cellW;
@@ -430,11 +601,10 @@ export class CampusRenderer {
       ctx.fillRect(Math.round(kx - 1), Math.round(ky - 1), 2, 2);
     }
 
-    // 4. Three Amos markers (Always visible on minimap, color-coded to their outfits!)
     const amosColors: Record<1 | 2 | 3, string> = {
-      1: '#D97757', // Cropped brown overshirt -> warm terracotta-amber
-      2: '#F43F5E', // Black jacket -> vivid rose-crimson for visibility on black
-      3: '#60A5FA', // Blue cotton vest -> crisp sky blue
+      1: '#D97757',
+      2: '#F43F5E',
+      3: '#60A5FA',
     };
     for (const amos of amosList) {
       const ax = padX + amos.x * cellW;
@@ -445,7 +615,6 @@ export class CampusRenderer {
       ctx.fill();
     }
 
-    // 5. Jiaqi's current position marker (Crisp bright white with soft ring)
     const jx = padX + player.x * cellW;
     const jy = padY + player.y * cellH;
     ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
