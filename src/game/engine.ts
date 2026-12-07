@@ -289,76 +289,165 @@ function canOccupyPoint(state: GameState, x: number, y: number, radius = 0.31): 
 }
 
 /**
+ * Attempts to advance Jiaqi smoothly along a single cardinal axis with generous lane-centering
+ * corner assist so turning into 1-tile corridors feels effortless on both keyboard and joystick.
+ */
+function tryMoveCardinal(
+  state: GameState,
+  dir: Direction,
+  step: number
+): boolean {
+  const { player } = state;
+  const dv = DIR_VECTORS[dir];
+
+  if (dv.dc !== 0) {
+    const nextX = player.x + dv.dc * step;
+    if (canOccupyPoint(state, nextX, player.y)) {
+      player.x = nextX;
+      // Gently self-center vertically while walking a horizontal corridor for crisp upcoming turns
+      const centerY = Math.floor(player.y) + 0.5;
+      const diffY = centerY - player.y;
+      if (Math.abs(diffY) > 0.005) {
+        const alignY = player.y + Math.sign(diffY) * Math.min(Math.abs(diffY), step * 0.45);
+        if (canOccupyPoint(state, player.x, alignY)) {
+          player.y = alignY;
+        }
+      }
+      return true;
+    }
+
+    // Corner-glide assist: if the next tile ahead along this lane is walkable, slide toward lane center
+    const targetCol = Math.floor(player.x + dv.dc * 0.55);
+    const curRow = Math.floor(player.y);
+    const centerY = curRow + 0.5;
+    const diffY = centerY - player.y;
+    if (isWalkableAt(state.maze, targetCol, curRow) && Math.abs(diffY) > 0.005 && Math.abs(diffY) < 0.48) {
+      const slideStep = Math.min(Math.abs(diffY), step * 1.15);
+      const assistY = player.y + Math.sign(diffY) * slideStep;
+      if (canOccupyPoint(state, player.x, assistY)) {
+        player.y = assistY;
+        const leftover = Math.max(0, step - slideStep * 0.5);
+        if (leftover > 0 && canOccupyPoint(state, player.x + dv.dc * leftover, player.y)) {
+          player.x += dv.dc * leftover;
+        }
+        return true;
+      }
+    }
+    return false;
+  } else {
+    const nextY = player.y + dv.dr * step;
+    if (canOccupyPoint(state, player.x, nextY)) {
+      player.y = nextY;
+      // Gently self-center horizontally while walking a vertical corridor
+      const centerX = Math.floor(player.x) + 0.5;
+      const diffX = centerX - player.x;
+      if (Math.abs(diffX) > 0.005) {
+        const alignX = player.x + Math.sign(diffX) * Math.min(Math.abs(diffX), step * 0.45);
+        if (canOccupyPoint(state, alignX, player.y)) {
+          player.x = alignX;
+        }
+      }
+      return true;
+    }
+
+    // Corner-glide assist into vertical corridor
+    const curCol = Math.floor(player.x);
+    const targetRow = Math.floor(player.y + dv.dr * 0.55);
+    const centerX = curCol + 0.5;
+    const diffX = centerX - player.x;
+    if (isWalkableAt(state.maze, curCol, targetRow) && Math.abs(diffX) > 0.005 && Math.abs(diffX) < 0.48) {
+      const slideStep = Math.min(Math.abs(diffX), step * 1.15);
+      const assistX = player.x + Math.sign(diffX) * slideStep;
+      if (canOccupyPoint(state, assistX, player.y)) {
+        player.x = assistX;
+        const leftover = Math.max(0, step - slideStep * 0.5);
+        if (leftover > 0 && canOccupyPoint(state, player.x, player.y + dv.dr * leftover)) {
+          player.y += dv.dr * leftover;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+/**
  * Moves Jiaqi directly across the maze corridors using keyboard or virtual joystick.
- * Speed scales continuously with stamina (1.2x at 100 -> 0.5x at 0) and 1.5x when Energy Drink is active.
+ * Uses full-speed 4-way maze steering with automatic corner-glide turn assist so touch joystick
+ * feels just as snappy and smooth as desktop keyboard controls!
  */
 function movePlayer(state: GameState, input: InputState, dt: number): void {
   const { player } = state;
   let vx = 0;
   let vy = 0;
+  let usingJoystick = false;
 
   if (input.left) vx -= 1;
   if (input.right) vx += 1;
   if (input.up) vy -= 1;
   if (input.down) vy += 1;
 
-  if (vx === 0 && vy === 0 && (Math.abs(input.joyDx) > 0.08 || Math.abs(input.joyDy) > 0.08)) {
+  if (vx === 0 && vy === 0 && (Math.abs(input.joyDx) > 0.12 || Math.abs(input.joyDy) > 0.12)) {
     vx = input.joyDx;
     vy = input.joyDy;
+    usingJoystick = true;
   }
 
   const mag = Math.hypot(vx, vy);
-  if (mag < 0.01) {
+  if (mag < 0.12) {
     player.moving = false;
     return;
   }
 
-  // Clamp magnitude to 1 while preserving proportional analog stick speed if gentle
-  const speedScale = Math.min(1, mag);
-  vx /= mag;
-  vy /= mag;
-
-  if (Math.abs(vx) >= Math.abs(vy)) {
-    player.dir = vx > 0 ? 'right' : 'left';
-  } else {
-    player.dir = vy > 0 ? 'down' : 'up';
-  }
-
   const mult = computePlayerSpeedMultiplier(player.stamina, player.energyBoostTimer);
-  const step = BASE_PLAYER_SPEED * mult * speedScale * dt;
+  // Match desktop keyboard 100% full speed immediately once past the joystick deadzone
+  const step = BASE_PLAYER_SPEED * mult * dt;
   const prevX = player.x;
   const prevY = player.y;
 
-  if (Math.abs(vx) > 0.01) {
-    const nextX = player.x + vx * step;
-    if (canOccupyPoint(state, nextX, player.y)) {
-      player.x = nextX;
+  const horizDir: Direction | null = vx > 0.15 ? 'right' : vx < -0.15 ? 'left' : null;
+  const vertDir: Direction | null = vy > 0.15 ? 'down' : vy < -0.15 ? 'up' : null;
+
+  // Build priority list of desired cardinal directions:
+  // 1) Dominant axis first (with gentle hysteresis for joystick diagonal stability)
+  // 2) Secondary axis if angling toward a turn (lets you glide seamlessly around corners!)
+  const candidates: Direction[] = [];
+  const absX = Math.abs(vx);
+  const absY = Math.abs(vy);
+
+  if (horizDir && vertDir) {
+    const preferHoriz = usingJoystick
+      ? player.dir === 'left' || player.dir === 'right'
+        ? absX >= absY * 0.85
+        : absX > absY * 1.15
+      : absX >= absY;
+
+    if (preferHoriz) {
+      candidates.push(horizDir, vertDir);
     } else {
-      const tileCenterY = Math.floor(player.y) + 0.5;
-      const diffY = tileCenterY - player.y;
-      if (Math.abs(diffY) > 0.02 && Math.abs(diffY) < 0.42) {
-        const assistY = player.y + Math.sign(diffY) * Math.min(Math.abs(diffY), step * 0.9);
-        if (canOccupyPoint(state, player.x, assistY)) {
-          player.y = assistY;
-        }
-      }
+      candidates.push(vertDir, horizDir);
+    }
+  } else if (horizDir) {
+    candidates.push(horizDir);
+  } else if (vertDir) {
+    candidates.push(vertDir);
+  }
+
+  // If primary desired direction is temporarily blocked before an intersection, also allow
+  // continuing along current travel direction if it's perpendicular and wasn't already listed
+  let movedDir: Direction | null = null;
+  for (const dir of candidates) {
+    if (tryMoveCardinal(state, dir, step)) {
+      movedDir = dir;
+      break;
     }
   }
 
-  if (Math.abs(vy) > 0.01) {
-    const nextY = player.y + vy * step;
-    if (canOccupyPoint(state, player.x, nextY)) {
-      player.y = nextY;
-    } else {
-      const tileCenterX = Math.floor(player.x) + 0.5;
-      const diffX = tileCenterX - player.x;
-      if (Math.abs(diffX) > 0.02 && Math.abs(diffX) < 0.42) {
-        const assistX = player.x + Math.sign(diffX) * Math.min(Math.abs(diffX), step * 0.9);
-        if (canOccupyPoint(state, assistX, player.y)) {
-          player.x = assistX;
-        }
-      }
-    }
+  // Always face the intended primary direction when stopped against a wall, or the moved direction
+  if (movedDir) {
+    player.dir = movedDir;
+  } else if (candidates.length > 0) {
+    player.dir = candidates[0];
   }
 
   const movedDist = Math.hypot(player.x - prevX, player.y - prevY);

@@ -280,3 +280,26 @@ test('Stationary board layout fits entire 25x19 maze cleanly across phone, table
     assert.ok(layout.originY >= 0 && layout.originY + layout.worldH <= h, `${label} overflows vertically`);
   }
 });
+
+test('Virtual joystick matches desktop keyboard speed 1:1 even at sloppy thumb angles', () => {
+  const kbState = createInitialGameState('playing', 1, 42);
+  const joyState = createInitialGameState('playing', 1, 42);
+
+  // Run 10 frames straight right on keyboard vs angled 28-deg right-down on virtual joystick
+  const kbInput: InputState = { ...IDLE_INPUT, right: true };
+  const angledJoyInput: InputState = { ...IDLE_INPUT, joyDx: 0.88, joyDy: 0.47 };
+
+  for (let i = 0; i < 10; i++) {
+    stepGame(kbState, kbInput, 0.05);
+    stepGame(joyState, angledJoyInput, 0.05);
+  }
+
+  assert.ok(
+    Math.abs(joyState.player.x - kbState.player.x) < 0.01,
+    `Joystick X (${joyState.player.x.toFixed(3)}) should match keyboard X (${kbState.player.x.toFixed(3)})`
+  );
+  assert.ok(
+    Math.abs(joyState.player.y - kbState.player.y) < 0.01,
+    `Joystick should self-center cleanly like keyboard without rubbing wall`
+  );
+});
